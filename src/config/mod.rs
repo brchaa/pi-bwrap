@@ -1,0 +1,260 @@
+//! Declarative sandbox configuration values.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+use crate::plan::HostEnv;
+
+/// Base directory resolved from host environment or XDG defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BaseDir {
+    Home,
+    CacheHome,
+    DataHome,
+    RuntimeDir,
+}
+
+/// Host directory materialization behavior before bind-mounting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirCreation {
+    CreateIfMissing,
+    IfExists,
+}
+
+/// Resolved writable directory target and its materialization policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedWritable {
+    pub path: PathBuf,
+    pub creation: DirCreation,
+}
+
+/// Host path anchored under a [`BaseDir`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BasePath {
+    pub base: BaseDir,
+    pub rel: &'static str,
+}
+
+impl BasePath {
+    pub const fn new(base: BaseDir, rel: &'static str) -> Self {
+        Self { base, rel }
+    }
+
+    pub fn resolve(&self, env: &HostEnv) -> PathBuf {
+        join_non_empty(env.base_dir(self.base), self.rel)
+    }
+}
+
+/// A writable bind-mount rule declared in [`SandboxConfig`].
+///
+/// Explicit environment-variable overrides preserve tool-native path semantics (no tilde
+/// expansion) and resolve with `CreateIfMissing`, while built-in optional toolchain defaults
+/// resolve with their configured fallback policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WritableEntry {
+    /// `<base>/<rel>` with a fixed materialization policy.
+    Under {
+        base: BaseDir,
+        rel: &'static str,
+        creation: DirCreation,
+    },
+    /// `${var}/<suffix>` as `CreateIfMissing` when set, otherwise `<fallback_base>/<fallback_rel>`.
+    EnvOrUnder {
+        var: &'static str,
+        suffix: &'static str,
+        fallback_base: BaseDir,
+        fallback_rel: &'static str,
+        fallback_creation: DirCreation,
+    },
+    /// Active only when `${var}` is set and non-empty.
+    EnvOptional {
+        var: &'static str,
+        creation: DirCreation,
+    },
+}
+
+impl WritableEntry {
+    pub const fn under(base: BaseDir, rel: &'static str, creation: DirCreation) -> Self {
+        Self::Under {
+            base,
+            rel,
+            creation,
+        }
+    }
+
+    pub const fn env_or_under(
+        var: &'static str,
+        suffix: &'static str,
+        fallback_base: BaseDir,
+        fallback_rel: &'static str,
+        fallback_creation: DirCreation,
+    ) -> Self {
+        Self::EnvOrUnder {
+            var,
+            suffix,
+            fallback_base,
+            fallback_rel,
+            fallback_creation,
+        }
+    }
+
+    pub const fn env_optional(var: &'static str, creation: DirCreation) -> Self {
+        Self::EnvOptional { var, creation }
+    }
+
+    /// Resolves both the host path and its effective [`DirCreation`] policy against `env`.
+    pub fn resolve(&self, env: &HostEnv) -> Option<ResolvedWritable> {
+        match self {
+            Self::Under {
+                base,
+                rel,
+                creation,
+            } => Some(ResolvedWritable {
+                path: join_non_empty(env.base_dir(*base), rel),
+                creation: *creation,
+            }),
+            Self::EnvOrUnder {
+                var,
+                suffix,
+                fallback_base,
+                fallback_rel,
+                fallback_creation,
+            } => match env.non_empty_var(var) {
+                Some(raw) => Some(ResolvedWritable {
+                    path: join_non_empty(PathBuf::from(raw), suffix),
+                    creation: DirCreation::CreateIfMissing,
+                }),
+                None => Some(ResolvedWritable {
+                    path: join_non_empty(env.base_dir(*fallback_base), fallback_rel),
+                    creation: *fallback_creation,
+                }),
+            },
+            Self::EnvOptional { var, creation } => {
+                env.non_empty_var(var).map(|raw| ResolvedWritable {
+                    path: PathBuf::from(raw),
+                    creation: *creation,
+                })
+            }
+        }
+    }
+}
+
+/// Target executable and fixed leading arguments invoked inside `bwrap`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchCommand {
+    pub program: OsString,
+    pub args: Vec<OsString>,
+}
+
+impl LaunchCommand {
+    pub fn new(
+        program: impl Into<OsString>,
+        args: impl IntoIterator<Item = impl Into<OsString>>,
+    ) -> Self {
+        Self {
+            program: program.into(),
+            args: args.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    /// Combines the fixed launch command with passthrough CLI arguments.
+    pub fn to_argv(&self, passthrough_args: &[OsString]) -> Vec<OsString> {
+        let mut argv = Vec::with_capacity(1 + self.args.len() + passthrough_args.len());
+        argv.push(self.program.clone());
+        argv.extend(self.args.iter().cloned());
+        argv.extend(passthrough_args.iter().cloned());
+        argv
+    }
+}
+
+/// Declarative sandbox policy serving as the single source of truth for mounts and target launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxConfig {
+    pub writable_entries: Vec<WritableEntry>,
+    pub masked_paths: Vec<BasePath>,
+    pub ssh_main_config: PathBuf,
+    pub ssh_drop_in_dir: PathBuf,
+    pub launch: LaunchCommand,
+}
+
+impl SandboxConfig {
+    /// Returns the built-in sandbox policy for `pi-coding-agent`.
+    ///
+    /// Explicit tool-specific overrides (`YARN_GLOBAL_FOLDER`, `CARGO_HOME`, `RUSTUP_HOME`,
+    /// `XDG_BIN_HOME`, and optional env overrides) use `CreateIfMissing`. Derived paths under
+    /// shared XDG roots such as `$XDG_DATA_HOME/uv` stay `IfExists` because desktop sessions
+    /// commonly export `XDG_DATA_HOME` regardless of whether `uv` is installed.
+    pub fn builtin() -> Self {
+        Self {
+            writable_entries: vec![
+                WritableEntry::under(BaseDir::CacheHome, "", DirCreation::CreateIfMissing),
+                WritableEntry::env_or_under(
+                    "YARN_GLOBAL_FOLDER",
+                    "cache",
+                    BaseDir::Home,
+                    ".yarn/berry/cache",
+                    DirCreation::IfExists,
+                ),
+                WritableEntry::env_or_under(
+                    "CARGO_HOME",
+                    "",
+                    BaseDir::Home,
+                    ".cargo",
+                    DirCreation::IfExists,
+                ),
+                WritableEntry::env_or_under(
+                    "RUSTUP_HOME",
+                    "",
+                    BaseDir::Home,
+                    ".rustup",
+                    DirCreation::IfExists,
+                ),
+                WritableEntry::under(BaseDir::Home, ".m2/repository", DirCreation::IfExists),
+                WritableEntry::under(BaseDir::Home, ".m2/wrapper", DirCreation::IfExists),
+                WritableEntry::under(BaseDir::DataHome, "uv", DirCreation::IfExists),
+                WritableEntry::env_or_under(
+                    "XDG_BIN_HOME",
+                    "",
+                    BaseDir::Home,
+                    ".local/bin",
+                    DirCreation::IfExists,
+                ),
+                WritableEntry::env_optional("YARN_CACHE_FOLDER", DirCreation::CreateIfMissing),
+                WritableEntry::env_optional("CARGO_TARGET_DIR", DirCreation::CreateIfMissing),
+                WritableEntry::env_optional("PIP_CACHE_DIR", DirCreation::CreateIfMissing),
+                WritableEntry::env_optional("PYTHONUSERBASE", DirCreation::CreateIfMissing),
+                WritableEntry::env_optional("UV_CACHE_DIR", DirCreation::CreateIfMissing),
+                WritableEntry::env_optional("UV_PYTHON_INSTALL_DIR", DirCreation::CreateIfMissing),
+                WritableEntry::env_optional("UV_PYTHON_BIN_DIR", DirCreation::CreateIfMissing),
+                WritableEntry::env_optional("UV_TOOL_DIR", DirCreation::CreateIfMissing),
+                WritableEntry::env_optional("UV_TOOL_BIN_DIR", DirCreation::CreateIfMissing),
+                WritableEntry::env_optional("UV_PROJECT_ENVIRONMENT", DirCreation::CreateIfMissing),
+                WritableEntry::under(BaseDir::RuntimeDir, "", DirCreation::CreateIfMissing),
+            ],
+            masked_paths: vec![BasePath::new(BaseDir::Home, ".gemini")],
+            ssh_main_config: PathBuf::from("/etc/ssh/ssh_config"),
+            ssh_drop_in_dir: PathBuf::from("/etc/ssh/ssh_config.d"),
+            launch: LaunchCommand::new(
+                "fnm",
+                [
+                    "exec",
+                    "--using",
+                    "default",
+                    "pnpm",
+                    "dlx",
+                    "--allow-build=@google/genai",
+                    "--allow-build=protobufjs",
+                    "--yes",
+                    "@earendil-works/pi-coding-agent",
+                ],
+            ),
+        }
+    }
+}
+
+fn join_non_empty(base: PathBuf, rel: &str) -> PathBuf {
+    if rel.is_empty() { base } else { base.join(rel) }
+}
+
+#[cfg(test)]
+mod test;

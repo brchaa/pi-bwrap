@@ -1,0 +1,354 @@
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitCode, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+
+use crate::config::{BaseDir, DirCreation, LaunchCommand, SandboxConfig, WritableEntry};
+use crate::runtime::SandboxLauncher;
+
+const WORKER_ROLE: &str = "PI_BWRAP_LIVE_WORKER_ROLE";
+const CONTROL_DIR: &str = "PI_BWRAP_LIVE_CONTROL_DIR";
+const EXPECT_SHARED: &str = "PI_BWRAP_LIVE_EXPECT_SHARED";
+const PNPM_STORE: &str = "PI_BWRAP_LIVE_PNPM_STORE";
+const WORKER_TEST: &str = "runtime::live_test::live_worker";
+const WAIT_FOR_FILE: &str = r#"
+wait_for_file() {
+    attempts=0
+    while [ ! -e "$1" ]; do
+        attempts=$((attempts + 1))
+        if [ "$attempts" -ge 750 ]; then
+            printf 'timed out waiting for %s\n' "$1" >&2
+            exit 1
+        fi
+        sleep 0.02
+    done
+}
+"#;
+
+#[derive(Clone, Copy)]
+enum WorkerRole {
+    Producer,
+    Consumer,
+}
+
+impl WorkerRole {
+    fn from_env() -> Option<Self> {
+        let role = env::var(WORKER_ROLE).ok()?;
+        Some(match role.as_str() {
+            "producer" => Self::Producer,
+            "consumer" => Self::Consumer,
+            _ => panic!("unknown live worker role: {role}"),
+        })
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Producer => "producer",
+            Self::Consumer => "consumer",
+        }
+    }
+
+    fn script(self) -> String {
+        let body = match self {
+            Self::Producer => {
+                r#"
+set -eu
+tmp_inode=$(stat -c %d:%i /tmp)
+var_tmp_inode=$(stat -c %d:%i /var/tmp)
+test "$tmp_inode" = "$var_tmp_inode"
+printf 'shared-ok\n' > /tmp/probe
+: > "$PI_BWRAP_LIVE_CONTROL_DIR/probe-ready"
+wait_for_file "$PI_BWRAP_LIVE_CONTROL_DIR/consumer-exited"
+test "$(cat /tmp/probe)" = 'shared-ok'
+printf 'producer-alive\n' > /tmp/after-consumer
+"#
+            }
+            Self::Consumer => {
+                r#"
+set -eu
+tmp_inode=$(stat -c %d:%i /tmp)
+var_tmp_inode=$(stat -c %d:%i /var/tmp)
+test "$tmp_inode" = "$var_tmp_inode"
+wait_for_file "$PI_BWRAP_LIVE_CONTROL_DIR/probe-ready"
+if [ "$PI_BWRAP_LIVE_EXPECT_SHARED" = 'yes' ]; then
+    test "$(cat /tmp/probe)" = 'shared-ok'
+else
+    test ! -e /tmp/probe
+fi
+: > "$PI_BWRAP_LIVE_CONTROL_DIR/consumer-observed"
+"#
+            }
+        };
+        format!("{WAIT_FOR_FILE}\n{body}")
+    }
+}
+
+struct LiveWorker {
+    name: &'static str,
+    child: Option<Child>,
+}
+
+impl LiveWorker {
+    fn spawn(sandbox: &LiveSandbox, name: &'static str, role: WorkerRole, cwd: &Path) -> Self {
+        let path = format!(
+            "{}:{}",
+            sandbox.bin.display(),
+            env::var("PATH").expect("PATH must be set for live tests")
+        );
+        let child = Command::new(env::current_exe().expect("current test executable"))
+            .args([
+                "--exact",
+                WORKER_TEST,
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .current_dir(cwd)
+            .env_clear()
+            .env("PATH", path)
+            .env("HOME", &sandbox.home)
+            .env("XDG_RUNTIME_DIR", &sandbox.runtime)
+            .env("XDG_CACHE_HOME", &sandbox.cache)
+            .env("PI_CODING_AGENT_DIR", &sandbox.agent)
+            .env(WORKER_ROLE, role.as_str())
+            .env(CONTROL_DIR, &sandbox.control)
+            .env(
+                EXPECT_SHARED,
+                if cwd == sandbox.cwd_a.as_path() {
+                    "yes"
+                } else {
+                    "no"
+                },
+            )
+            .env(PNPM_STORE, &sandbox.pnpm_store)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn live worker");
+        Self {
+            name,
+            child: Some(child),
+        }
+    }
+
+    fn assert_running(&mut self) {
+        let status = self
+            .child
+            .as_mut()
+            .expect("live worker child")
+            .try_wait()
+            .expect("query live worker status");
+        assert!(
+            status.is_none(),
+            "{} exited before the lifecycle assertion: {status:?}",
+            self.name
+        );
+    }
+
+    fn finish(mut self) {
+        let output = self
+            .child
+            .take()
+            .expect("live worker child")
+            .wait_with_output()
+            .expect("wait for live worker");
+        Self::assert_success(self.name, &output);
+    }
+
+    fn assert_success(name: &str, output: &Output) {
+        assert!(
+            output.status.success(),
+            "{name} failed with {}:\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+impl Drop for LiveWorker {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+struct LiveSandbox {
+    _root: TempDir,
+    home: PathBuf,
+    runtime: PathBuf,
+    cache: PathBuf,
+    agent: PathBuf,
+    pnpm_store: PathBuf,
+    control: PathBuf,
+    bin: PathBuf,
+    cwd_a: PathBuf,
+    cwd_b: PathBuf,
+}
+
+impl LiveSandbox {
+    fn new() -> Self {
+        let root = TempDir::new().expect("isolated live test root");
+        let home = root.path().join("home");
+        let runtime = root.path().join("runtime");
+        let cache = home.join("cache");
+        let agent = home.join("agent");
+        let pnpm_store = root.path().join("pnpm-store");
+        let control = home.join("control");
+        let bin = root.path().join("bin");
+        let cwd_a = root.path().join("cwd-a");
+        let cwd_b = root.path().join("cwd-b");
+        for dir in [
+            &home,
+            &runtime,
+            &cache,
+            &agent,
+            &pnpm_store,
+            &control,
+            &bin,
+            &cwd_a,
+            &cwd_b,
+        ] {
+            fs::create_dir_all(dir).expect("create isolated live test directory");
+        }
+
+        let fnm = bin.join("fnm");
+        fs::write(
+            &fnm,
+            r#"#!/bin/sh
+if [ "$4" = 'pnpm' ] && [ "$5" = 'store' ] && [ "$6" = 'path' ]; then
+    printf '%s\n' "$PI_BWRAP_LIVE_PNPM_STORE"
+    exit 0
+fi
+printf 'unexpected fake fnm arguments\n' >&2
+exit 1
+"#,
+        )
+        .expect("write fake fnm");
+        fs::set_permissions(&fnm, fs::Permissions::from_mode(0o755))
+            .expect("make fake fnm executable");
+
+        Self {
+            _root: root,
+            home,
+            runtime,
+            cache,
+            agent,
+            pnpm_store,
+            control,
+            bin,
+            cwd_a,
+            cwd_b,
+        }
+    }
+
+    fn tmp_dir(&self, cwd: &Path) -> PathBuf {
+        let canonical_cwd = fs::canonicalize(cwd).expect("canonical live CWD");
+        let digest = Sha256::digest(canonical_cwd.as_os_str().as_bytes());
+        let name = digest[..16]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        fs::canonicalize(&self.runtime)
+            .expect("canonical live runtime dir")
+            .join("pi-tmp")
+            .join(name)
+    }
+}
+
+fn worker_config(script: String) -> SandboxConfig {
+    let home = PathBuf::from(env::var_os("HOME").expect("live worker HOME"));
+    SandboxConfig {
+        writable_entries: vec![WritableEntry::under(
+            BaseDir::Home,
+            "control",
+            DirCreation::CreateIfMissing,
+        )],
+        masked_paths: vec![],
+        ssh_main_config: home.join("missing-ssh-config"),
+        ssh_drop_in_dir: home.join("missing-ssh-config.d"),
+        launch: LaunchCommand::new(
+            "/bin/sh",
+            vec![OsString::from("-c"), OsString::from(script)],
+        ),
+    }
+}
+
+fn wait_for_file(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {}",
+            path.display()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn run_tmp_pair_test(same_cwd: bool) {
+    let sandbox = LiveSandbox::new();
+    let mut producer =
+        LiveWorker::spawn(&sandbox, "producer", WorkerRole::Producer, &sandbox.cwd_a);
+    let consumer_cwd = if same_cwd {
+        &sandbox.cwd_a
+    } else {
+        &sandbox.cwd_b
+    };
+    let consumer = LiveWorker::spawn(&sandbox, "consumer", WorkerRole::Consumer, consumer_cwd);
+    let producer_tmp = sandbox.tmp_dir(&sandbox.cwd_a);
+    let consumer_tmp = sandbox.tmp_dir(consumer_cwd);
+
+    wait_for_file(&sandbox.control.join("consumer-observed"));
+    consumer.finish();
+    producer.assert_running();
+    assert!(
+        producer_tmp.join("probe").exists(),
+        "consumer exit must not clean the producer's active tmp"
+    );
+    if !same_cwd {
+        assert_ne!(producer_tmp, consumer_tmp);
+        assert!(!consumer_tmp.join("probe").exists());
+    }
+
+    fs::write(sandbox.control.join("consumer-exited"), b"")
+        .expect("allow producer to verify post-consumer state");
+    producer.finish();
+    assert!(
+        producer_tmp.join("probe").exists() && producer_tmp.join("after-consumer").exists(),
+        "shared tmp entries must remain after the last instance exits"
+    );
+}
+
+#[test]
+#[ignore = "requires host Bubblewrap"]
+fn live_worker() {
+    let Some(role) = WorkerRole::from_env() else {
+        return;
+    };
+    let launcher = SandboxLauncher::new(worker_config(role.script()));
+    let status = launcher.run(&[]).expect("run live sandbox worker");
+    assert_eq!(status, ExitCode::SUCCESS);
+}
+
+#[test]
+#[ignore = "requires host Bubblewrap"]
+fn live_same_cwd_shares_tmp() {
+    run_tmp_pair_test(true);
+}
+
+#[test]
+#[ignore = "requires host Bubblewrap"]
+fn live_different_cwd_isolates_tmp() {
+    run_tmp_pair_test(false);
+}

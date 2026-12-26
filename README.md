@@ -1,0 +1,56 @@
+# pi-bwrap
+
+Bubblewrap sandbox launcher for `@earendil-works/pi-coding-agent`.
+
+## Requirements
+
+- Linux with `bubblewrap` supporting `--bind-fd` (verified `--help` support on `bubblewrap 0.13.1`)
+- `fnm` with a configured `default` Node.js alias (enables `pnpm` via Corepack automatically when absent)
+- For multi-arch installation (`./install.sh`): Rust targets `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` plus a configured musl linker for cross-compilation (e.g. `aarch64-linux-musl-gcc` in `~/.cargo/config.toml`)
+
+## Behavior
+
+- Mounts `/` read-only (`--ro-bind / /`) and `/dev` via `--dev-bind /dev /dev`.
+- Shares `/tmp` and `/var/tmp` across `pi` instances running in the same canonical working directory via `$XDG_RUNTIME_DIR/pi-tmp/<sha256-prefix>` (`--bind-fd` pinned to the directory inode; the launcher does not remove entries on exit, so their lifetime follows host cleanup policy and the backing filesystem).
+- Masks `$HOME/.gemini` via `--tmpfs` (with a CWD exception when explicitly launched inside `~/.gemini`), and unconditionally masks `$XDG_RUNTIME_DIR/pi-tmp` after all writable/CWD mounts while rejecting launches from inside the shared-tmp root.
+- Reads `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR` from the environment and passes all CLI arguments verbatim to `pi-coding-agent`.
+- Creates required directories and explicit environment-variable override directories if missing, while mounting built-in optional toolchain defaults only when they already exist.
+
+## Install
+
+Builds static `musl` binaries for both `amd64` and `aarch64` before publishing `$INSTALL_DIR/pi-amd64`, `$INSTALL_DIR/pi-aarch64`, and replacing `$INSTALL_DIR/pi` (file or symlink) with `$INSTALL_DIR/pi -> pi-<host-arch>` (default `INSTALL_DIR=~/bin`):
+
+```bash
+./install.sh
+```
+
+## Host Verification
+
+Nested `bwrap` cannot configure user-namespace UID maps inside an existing sandbox, so run live Bubblewrap checks on the host shell.
+
+### Automated tests
+
+Run the fast unit tests during development and the ignored live tests when changing sandbox behavior:
+
+```bash
+cargo test
+cargo test live_ -- --ignored --test-threads=1
+```
+
+The live tests launch real `bwrap` sandboxes with dummy shell commands and isolated temporary home, runtime, cache, agent, and CWD directories. They do not use the real `$XDG_RUNTIME_DIR/pi-tmp` or require network access.
+
+### Manual launcher checks
+
+```bash
+cargo build --release
+
+# 1. Bubblewrap --bind-fd capability check
+bwrap --ro-bind / / --dev-bind /dev /dev \
+  --bind-fd 3 /tmp --bind-fd 4 /var/tmp \
+  -- sh -c 'set -e; tmp_inode=$(stat -c %d:%i /tmp); var_tmp_inode=$(stat -c %d:%i /var/tmp); test "$tmp_inode" = "$var_tmp_inode"; echo ok' \
+  3<"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" \
+  4<"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+
+# 2. End-to-end launcher check (O_PATH --bind-fd + shared-tmp root mask + pi-coding-agent)
+./target/release/pi-bwrap --version
+```

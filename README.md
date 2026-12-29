@@ -10,7 +10,7 @@ Bubblewrap sandbox launcher for `@earendil-works/pi-coding-agent`.
 
 ## Behavior
 
-- Mounts `/` read-only (`--ro-bind / /`) and `/dev` via `--dev-bind /dev /dev`.
+- Mounts `/` read-only (`--ro-bind / /`) and `/dev` via `--dev-bind /dev /dev`. Bind-mounts the system procfs at `/proc` through `--proc /proc`, restoring writes allowed by host permissions, including user-namespace UID/GID map setup for Chromium's sandbox. This does not create a separate PID namespace.
 - Starts in the canonical working directory (CWD), but grants write access to its **immediate parent and the entire subtree**, including sibling projects. For example, launching in `~/src/app` makes `~/src` writable; launching in `~/app` makes the entire home directory writable. Host permissions, configured masks and shared temp mounts still apply. Symlinks do not grant access outside the tree.
 - Never expands the writable tree to `/`, `/tmp` or `/var/tmp`: direct children of these paths retain only their own tree. Starting at `/` does not grant a writable root, and starting at either temp root uses the shared temp mount. Configured masks can hide even a shared temp mount. Only the original CWD can be re-exposed inside a mask, never the host `/`, `/tmp` or `/var/tmp`. The existing `--dev-bind` covers `/dev`.
 - Shares `/tmp` and `/var/tmp` across instances with the same canonical CWD **and backing directory** via `--bind-fd`. Each launch pins its directory until exit. Changes to swap, mounts or backing availability can put new sessions on a different filesystem from running sessions. Restart all instances for the CWD after such a change. Old files are not migrated or deleted; their lifetime follows host cleanup.
@@ -30,7 +30,7 @@ Builds static `musl` binaries for both `amd64` and `aarch64` before publishing `
 
 ## Host Verification
 
-Nested `bwrap` cannot configure user-namespace UID maps inside an existing sandbox, so run live Bubblewrap checks on the host shell.
+Nested environments can restrict user-namespace UID map configuration or mount operations, so run live Bubblewrap checks on the host shell.
 
 ### Automated tests
 

@@ -77,6 +77,8 @@ impl WorkerRole {
             Self::Producer => {
                 r#"
 set -eu
+IFS= read -r current_comm < /proc/self/comm
+printf '%s\n' "$current_comm" > /proc/self/comm
 tmp_inode=$(stat -c %d:%i /tmp)
 var_tmp_inode=$(stat -c %d:%i /var/tmp)
 test "$tmp_inode" = "$var_tmp_inode"

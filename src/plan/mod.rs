@@ -185,6 +185,8 @@ impl BwrapPlan {
 
         Self::push_pair(&mut args, "--ro-bind", "/", "/");
         Self::push_pair(&mut args, "--dev-bind", "/dev", "/dev");
+        args.push(OsString::from("--proc"));
+        args.push(OsString::from("/proc"));
 
         if placement == WorkspaceMountPlacement::BeforeTmp {
             Self::push_bind(&mut args, root, root);

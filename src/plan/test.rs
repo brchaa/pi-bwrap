@@ -225,6 +225,32 @@ fn masked_root_or_shared_temp_cwd_never_reopens_the_host_root() {
 }
 
 #[test]
+fn proc_mount_overrides_read_only_root() {
+    let plan = BwrapPlan::new(
+        PathBuf::from("/home/tester/project"),
+        TMP_FDS,
+        private_tmp_roots(),
+        vec![],
+        None,
+        vec![],
+        vec![],
+        vec![],
+        vec![OsString::from("pi")],
+    );
+    let args = as_strings(plan.to_args());
+    let root = args
+        .windows(3)
+        .position(|w| w == ["--ro-bind", "/", "/"])
+        .expect("read-only root mount");
+    let proc = find_flag_pair(&args, "--proc", "/proc");
+    assert_eq!(proc.len(), 1);
+    assert!(
+        root < proc[0],
+        "proc must override the read-only root mount"
+    );
+}
+
+#[test]
 fn dev_parent_keeps_device_access_and_original_cwd() {
     let plan = BwrapPlan::new(
         PathBuf::from("/dev/shm"),

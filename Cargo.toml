@@ -6,7 +6,7 @@ description = "Bubblewrap sandbox launcher for pi-coding-agent"
 
 [dependencies]
 libc = "0.2"
-rustix = { version = "1", features = ["fs", "process"] }
+rustix = { version = "1", features = ["fs", "process", "system"] }
 sha2 = "0.10"
 snafu = "0.8"
 

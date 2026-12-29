@@ -35,7 +35,7 @@ fn shared_tmp_dir_shares_per_cwd_and_keeps_entries_after_drop() {
     let dir_b = SharedTmpDir::prepare(runtime_root.path(), cwd_b).expect("tmp dir b");
 
     assert_eq!(
-        dir_a1.root(),
+        dir_a1.private_roots()[0],
         fs::canonicalize(runtime_root.path().join("pi-tmp")).expect("canon pi-tmp")
     );
 
@@ -154,7 +154,7 @@ fn shared_tmp_dir_rejects_launching_inside_private_root() {
     let runtime_root = TempDir::new().expect("temp runtime dir");
     let seed_dir = SharedTmpDir::prepare(runtime_root.path(), Path::new("/workspace/ok"))
         .expect("seed tmp dir");
-    let shared_tmp_root = seed_dir.root().to_path_buf();
+    let shared_tmp_root = seed_dir.private_roots()[0].clone();
     let descendant = shared_tmp_root.join("some-session");
     drop(seed_dir);
 

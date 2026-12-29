@@ -11,8 +11,11 @@ const TMP_FDS: SharedTmpFds = SharedTmpFds {
     var_tmp_fd: 12,
 };
 
-fn shared_tmp_root() -> PathBuf {
-    PathBuf::from("/run/user/1000/pi-tmp")
+fn private_tmp_roots() -> Vec<PathBuf> {
+    vec![
+        PathBuf::from("/run/user/1000/pi-tmp"),
+        PathBuf::from("/dev/shm/pi-bwrap-1000"),
+    ]
 }
 
 fn host_env(pairs: &[(&str, &str)]) -> HostEnv {
@@ -152,7 +155,7 @@ fn masks_win_over_early_cwd_and_overlapping_writable_ancestors_or_equals() {
     let plan = BwrapPlan::new(
         PathBuf::from("/home/tester"),
         TMP_FDS,
-        shared_tmp_root(),
+        private_tmp_roots(),
         vec![PathBuf::from("/home/tester/.gemini")],
         None,
         vec![
@@ -197,6 +200,10 @@ fn masks_win_over_early_cwd_and_overlapping_writable_ancestors_or_equals() {
         "duplicate writable dirs must be deduplicated"
     );
 
+    for root in private_tmp_roots() {
+        assert!(gemini_mask < find_flag_pair(&args, "--tmpfs", root.to_str().unwrap())[0]);
+    }
+
     let ssh_idx = args
         .windows(3)
         .position(|w| {
@@ -214,7 +221,7 @@ fn shared_tmp_mounts_win_over_exact_and_ancestor_writables_while_allowing_strict
         let plan = BwrapPlan::new(
             PathBuf::from(cwd),
             TMP_FDS,
-            shared_tmp_root(),
+            private_tmp_roots(),
             vec![PathBuf::from("/home/tester/.gemini")],
             None,
             vec![
@@ -266,7 +273,7 @@ fn temp_descendant_cwd_enclosing_masked_path_still_applies_mask_after_cwd() {
     let plan = BwrapPlan::new(
         PathBuf::from("/tmp/workspace"),
         TMP_FDS,
-        shared_tmp_root(),
+        private_tmp_roots(),
         vec![PathBuf::from("/tmp/workspace/home/.gemini")],
         None,
         vec![PathBuf::from("/home/tester/.cache")],
@@ -294,7 +301,7 @@ fn cwd_equal_to_or_inside_masked_path_binds_once_after_mask_but_before_shared_tm
         let plan = BwrapPlan::new(
             PathBuf::from(cwd),
             TMP_FDS,
-            nested_root.clone(),
+            vec![nested_root.clone()],
             vec![PathBuf::from("/home/tester/.gemini")],
             None,
             vec![PathBuf::from("/home/tester/.cache")],
@@ -320,7 +327,7 @@ fn tmp_overlay_orders_ancestors_before_overlay_descendants_after_and_skips_equal
     let plan = BwrapPlan::new(
         PathBuf::from("/home/tester/work"),
         TMP_FDS,
-        shared_tmp_root(),
+        private_tmp_roots(),
         vec![PathBuf::from("/home/tester/.gemini")],
         Some(PathBuf::from("/home/tester/.cache")),
         vec![
@@ -378,7 +385,7 @@ fn tmp_overlay_skips_temp_roots_and_mounts_temp_descendants_after_shared_tmp() {
         let plan = BwrapPlan::new(
             PathBuf::from("/home/tester/work"),
             TMP_FDS,
-            shared_tmp_root(),
+            private_tmp_roots(),
             vec![],
             Some(PathBuf::from(temp_root)),
             vec![],
@@ -396,7 +403,7 @@ fn tmp_overlay_skips_temp_roots_and_mounts_temp_descendants_after_shared_tmp() {
     let descendant_plan = BwrapPlan::new(
         PathBuf::from("/home/tester/work"),
         TMP_FDS,
-        shared_tmp_root(),
+        private_tmp_roots(),
         vec![],
         Some(PathBuf::from("/tmp/custom-cache")),
         vec![PathBuf::from("/tmp/custom-cache/sub")],
@@ -421,7 +428,7 @@ fn cwd_placement_around_tmp_overlays_preserves_overlay_descendants_and_masks() {
     let enclosing_plan = BwrapPlan::new(
         PathBuf::from("/home/tester"),
         TMP_FDS,
-        shared_tmp_root(),
+        private_tmp_roots(),
         vec![],
         Some(PathBuf::from("/home/tester/.cache")),
         vec![],
@@ -437,7 +444,7 @@ fn cwd_placement_around_tmp_overlays_preserves_overlay_descendants_and_masks() {
     let exact_plan = BwrapPlan::new(
         PathBuf::from("/home/tester/.cache"),
         TMP_FDS,
-        shared_tmp_root(),
+        private_tmp_roots(),
         vec![],
         Some(PathBuf::from("/home/tester/.cache")),
         vec![],
@@ -462,7 +469,7 @@ fn cwd_placement_around_tmp_overlays_preserves_overlay_descendants_and_masks() {
     let child_plan = BwrapPlan::new(
         PathBuf::from("/home/tester/.cache/project"),
         TMP_FDS,
-        shared_tmp_root(),
+        private_tmp_roots(),
         vec![PathBuf::from("/home/tester/.cache/project/.gemini")],
         Some(PathBuf::from("/home/tester/.cache")),
         vec![],
@@ -487,7 +494,7 @@ fn cwd_placement_around_tmp_overlays_preserves_overlay_descendants_and_masks() {
     let tmp_enclosing_plan = BwrapPlan::new(
         PathBuf::from("/tmp/workspace"),
         TMP_FDS,
-        shared_tmp_root(),
+        private_tmp_roots(),
         vec![],
         Some(PathBuf::from("/tmp/workspace/cache")),
         vec![],
@@ -504,7 +511,7 @@ fn cwd_placement_around_tmp_overlays_preserves_overlay_descendants_and_masks() {
     let masked_cwd_plan = BwrapPlan::new(
         PathBuf::from("/home/tester/.gemini"),
         TMP_FDS,
-        shared_tmp_root(),
+        private_tmp_roots(),
         vec![PathBuf::from("/home/tester/.gemini")],
         Some(PathBuf::from("/home/tester/.gemini/cache")),
         vec![],

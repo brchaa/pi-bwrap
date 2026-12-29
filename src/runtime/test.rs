@@ -263,6 +263,30 @@ fn materialize_dir_enforces_directory_type_and_creation_policy() {
 }
 
 #[test]
+fn collect_existing_subdirs_returns_sorted_real_directories_and_skips_symlinks_and_files() {
+    let dir = TempDir::new().expect("temp cache dir");
+    let external = TempDir::new().expect("external dir");
+    let canonical_dir = fs::canonicalize(dir.path()).expect("canon cache dir");
+
+    fs::create_dir(canonical_dir.join("zeta")).expect("create zeta");
+    fs::create_dir(canonical_dir.join("alpha")).expect("create alpha");
+    fs::write(canonical_dir.join("top-level.txt"), b"hello").expect("write file");
+    symlink(external.path(), canonical_dir.join("linked-dir")).expect("symlink to dir");
+    symlink(
+        external.path().join("missing"),
+        canonical_dir.join("broken-link"),
+    )
+    .expect("broken symlink");
+
+    let subdirs = SandboxLauncher::collect_existing_subdirs(&canonical_dir)
+        .expect("collect existing subdirs");
+    assert_eq!(
+        subdirs,
+        vec![canonical_dir.join("alpha"), canonical_dir.join("zeta")]
+    );
+}
+
+#[test]
 fn ensure_pnpm_store_handles_direct_success_fallback_enable_and_final_diagnostics() {
     let dir = TempDir::new().expect("temp dir");
 

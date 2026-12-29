@@ -111,30 +111,38 @@ pub struct SharedTmpFds {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CwdMount {
     BeforeTmp,
-    AfterTmpBeforeMasks,
+    AfterTmpBeforeOverlays,
+    AfterOverlaysBeforeMasks,
     AfterMasks,
-    CoveredBySharedTmp,
+    CoveredByMount,
 }
 
-/// Resolved `bwrap` mount, environment, and command plan (requires Bubblewrap with `--bind-fd`).
+/// Resolved `bwrap` mount, environment, and command plan (requires Bubblewrap with `--bind-fd`
+/// and `--tmp-overlay`).
 ///
 /// Mount precedence invariants:
-/// - Shared `/tmp` and `/var/tmp` mounts (`--bind-fd`) always win over writable ancestors
-///   (`/` or `/var`); writable targets equal to `/tmp` or `/var/tmp` are skipped so host temp
+/// - Shared `/tmp` and `/var/tmp` mounts (`--bind-fd`) always win over writable or overlay
+///   ancestors (`/` or `/var`); targets equal to `/tmp` or `/var/tmp` are skipped so host temp
 ///   roots cannot replace the per-CWD shared mount. Strict descendants of `/tmp` or `/var/tmp`
 ///   are mounted after the shared temp mounts.
-/// - Configured `masked_paths` (`--tmpfs`, e.g. `~/.gemini`) are emitted after all
-///   `writable_dirs` and after any CWD outside or enclosing them. Only a CWD equal to or inside
-///   a configured mask is bound after `masked_paths`.
+/// - An active `tmp_overlay_dir` (`--overlay-src <dir> --tmp-overlay <dir>`) wins over ancestor
+///   or equal `writable_dirs` and over an equal or enclosing CWD outside configured masks, while
+///   strict-descendant `writable_dirs` and a strict-descendant CWD (except temp ancestors) are
+///   bound after the overlay.
+/// - Configured `masked_paths` (`--tmpfs`, e.g. `~/.gemini`) are emitted after
+///   `tmp_overlay_dir`, all `writable_dirs`, and any CWD outside or enclosing them. Only a CWD
+///   equal to or inside a configured mask is bound after `masked_paths`, which also re-exposes
+///   any `tmp_overlay_dir` inside that masked CWD subtree.
 /// - The private `shared_tmp_root` (`$XDG_RUNTIME_DIR/pi-tmp`) is masked via `--tmpfs`
-///   unconditionally after all writable and CWD binds, so neither writable roots nor a CWD mask
-///   exception can re-expose the host shared-tmp namespace.
+///   unconditionally after all overlay, writable, and CWD binds, so neither writable roots nor a
+///   CWD mask exception can re-expose the host shared-tmp namespace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BwrapPlan {
     physical_cwd: PathBuf,
     shared_tmp_fds: SharedTmpFds,
     shared_tmp_root: PathBuf,
     masked_paths: Vec<PathBuf>,
+    tmp_overlay_dir: Option<PathBuf>,
     writable_dirs: Vec<PathBuf>,
     ssh_binds: Vec<FdBind>,
     env_overrides: Vec<(OsString, OsString)>,
@@ -148,6 +156,7 @@ impl BwrapPlan {
         shared_tmp_fds: SharedTmpFds,
         shared_tmp_root: PathBuf,
         masked_paths: Vec<PathBuf>,
+        tmp_overlay_dir: Option<PathBuf>,
         writable_dirs: Vec<PathBuf>,
         ssh_binds: Vec<FdBind>,
         env_overrides: Vec<(OsString, OsString)>,
@@ -158,7 +167,8 @@ impl BwrapPlan {
             shared_tmp_fds,
             shared_tmp_root,
             masked_paths: Self::dedup_paths(masked_paths),
-            writable_dirs: Self::dedup_paths(writable_dirs),
+            tmp_overlay_dir: tmp_overlay_dir.filter(|dir| !Self::is_temp_root(dir)),
+            writable_dirs: Self::dedup_shallowest_first(writable_dirs),
             ssh_binds,
             env_overrides,
             command,
@@ -178,7 +188,19 @@ impl BwrapPlan {
         }
 
         for dir in &self.writable_dirs {
-            if Self::is_strict_temp_ancestor(dir) {
+            if Self::is_strict_temp_ancestor(dir) && !self.is_overlay_or_descendant(dir) {
+                Self::push_bind(&mut args, dir, dir);
+            }
+        }
+
+        if let Some(dir) = &self.tmp_overlay_dir
+            && Self::is_strict_temp_ancestor(dir)
+        {
+            Self::push_tmp_overlay(&mut args, dir);
+        }
+
+        for dir in &self.writable_dirs {
+            if Self::is_strict_temp_ancestor(dir) && self.is_strict_overlay_descendant(dir) {
                 Self::push_bind(&mut args, dir, dir);
             }
         }
@@ -197,12 +219,34 @@ impl BwrapPlan {
         );
 
         for dir in &self.writable_dirs {
-            if !Self::is_temp_root(dir) && !Self::is_strict_temp_ancestor(dir) {
+            if !Self::is_temp_root(dir)
+                && !Self::is_strict_temp_ancestor(dir)
+                && !self.is_overlay_or_descendant(dir)
+            {
                 Self::push_bind(&mut args, dir, dir);
             }
         }
 
-        if cwd_mount == CwdMount::AfterTmpBeforeMasks {
+        if cwd_mount == CwdMount::AfterTmpBeforeOverlays {
+            Self::push_bind(&mut args, &self.physical_cwd, &self.physical_cwd);
+        }
+
+        if let Some(dir) = &self.tmp_overlay_dir
+            && !Self::is_strict_temp_ancestor(dir)
+        {
+            Self::push_tmp_overlay(&mut args, dir);
+        }
+
+        for dir in &self.writable_dirs {
+            if !Self::is_temp_root(dir)
+                && !Self::is_strict_temp_ancestor(dir)
+                && self.is_strict_overlay_descendant(dir)
+            {
+                Self::push_bind(&mut args, dir, dir);
+            }
+        }
+
+        if cwd_mount == CwdMount::AfterOverlaysBeforeMasks {
             Self::push_bind(&mut args, &self.physical_cwd, &self.physical_cwd);
         }
 
@@ -232,9 +276,13 @@ impl BwrapPlan {
         args
     }
 
+    pub(crate) fn is_temp_root(path: &Path) -> bool {
+        path == Path::new("/tmp") || path == Path::new("/var/tmp")
+    }
+
     fn cwd_mount_placement(&self) -> CwdMount {
         if Self::is_temp_root(&self.physical_cwd) {
-            return CwdMount::CoveredBySharedTmp;
+            return CwdMount::CoveredByMount;
         }
         if self
             .masked_paths
@@ -243,14 +291,36 @@ impl BwrapPlan {
         {
             return CwdMount::AfterMasks;
         }
+        if self.is_exact_overlay(&self.physical_cwd) {
+            return CwdMount::CoveredByMount;
+        }
+        if !Self::is_strict_temp_ancestor(&self.physical_cwd)
+            && self.is_strict_overlay_descendant(&self.physical_cwd)
+        {
+            return CwdMount::AfterOverlaysBeforeMasks;
+        }
         if self.physical_cwd.starts_with("/tmp") || self.physical_cwd.starts_with("/var/tmp") {
-            return CwdMount::AfterTmpBeforeMasks;
+            return CwdMount::AfterTmpBeforeOverlays;
         }
         CwdMount::BeforeTmp
     }
 
-    fn is_temp_root(path: &Path) -> bool {
-        path == Path::new("/tmp") || path == Path::new("/var/tmp")
+    fn is_exact_overlay(&self, path: &Path) -> bool {
+        self.tmp_overlay_dir
+            .as_deref()
+            .is_some_and(|overlay| path == overlay)
+    }
+
+    fn is_overlay_or_descendant(&self, path: &Path) -> bool {
+        self.tmp_overlay_dir
+            .as_deref()
+            .is_some_and(|overlay| path.starts_with(overlay))
+    }
+
+    fn is_strict_overlay_descendant(&self, path: &Path) -> bool {
+        self.tmp_overlay_dir
+            .as_deref()
+            .is_some_and(|overlay| path != overlay && path.starts_with(overlay))
     }
 
     fn is_strict_temp_ancestor(path: &Path) -> bool {
@@ -269,10 +339,23 @@ impl BwrapPlan {
         unique
     }
 
+    fn dedup_shallowest_first(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+        let mut unique = Self::dedup_paths(paths);
+        unique.sort_by_key(|path| path.components().count());
+        unique
+    }
+
     fn push_bind(args: &mut Vec<OsString>, src: &Path, dest: &Path) {
         args.push(OsString::from("--bind"));
         args.push(src.as_os_str().to_os_string());
         args.push(dest.as_os_str().to_os_string());
+    }
+
+    fn push_tmp_overlay(args: &mut Vec<OsString>, dir: &Path) {
+        args.push(OsString::from("--overlay-src"));
+        args.push(dir.as_os_str().to_os_string());
+        args.push(OsString::from("--tmp-overlay"));
+        args.push(dir.as_os_str().to_os_string());
     }
 
     fn push_bind_fd(args: &mut Vec<OsString>, fd: i32, dest: &Path) {

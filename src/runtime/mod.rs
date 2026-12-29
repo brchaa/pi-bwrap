@@ -79,6 +79,17 @@ impl SandboxLauncher {
             writable_dirs.push(canonical);
         }
 
+        let mut tmp_overlay_dir = None;
+        if let Some(spec) = &self.config.cache_overlay {
+            let path = spec.resolve(&host_env);
+            let overlay_dir = Self::materialize_dir(&path, DirCreation::CreateIfMissing)?
+                .expect("CreateIfMissing always produces a canonical directory");
+            if !BwrapPlan::is_temp_root(&overlay_dir) {
+                writable_dirs.extend(Self::collect_existing_subdirs(&overlay_dir)?);
+                tmp_overlay_dir = Some(overlay_dir);
+            }
+        }
+
         let mut masked_paths = Vec::new();
         for spec in &self.config.masked_paths {
             let path = spec.resolve(&host_env);
@@ -106,6 +117,7 @@ impl SandboxLauncher {
             shared_tmp_fds,
             shared_tmp_dir.root().to_path_buf(),
             masked_paths,
+            tmp_overlay_dir,
             writable_dirs,
             ssh_binds,
             env_overrides,
@@ -181,6 +193,44 @@ impl SandboxLauncher {
             }
             DirCreation::IfExists => Self::canonicalize_dir_if_exists(path),
         }
+    }
+
+    /// Snapshots existing immediate non-symlink subdirectories of canonical `dir` in sorted order.
+    ///
+    /// Assumes a trusted host cache tree and binds by pathname like other `writable_entries`
+    /// rather than FD-pinning each subdirectory.
+    fn collect_existing_subdirs(dir: &Path) -> Result<Vec<PathBuf>> {
+        let mut subdirs = Vec::new();
+        let entries = fs::read_dir(dir).with_whatever_context(|_| {
+            format!("failed to read overlay directory {}", dir.display())
+        })?;
+
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(err).with_whatever_context(|_| {
+                        format!("failed to read entry in {}", dir.display())
+                    });
+                }
+            };
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(err).with_whatever_context(|_| {
+                        format!("failed to inspect {}", entry.path().display())
+                    });
+                }
+            };
+            if file_type.is_dir() {
+                subdirs.push(dir.join(entry.file_name()));
+            }
+        }
+
+        subdirs.sort();
+        Ok(subdirs)
     }
 
     fn canonicalize_dir_if_exists(path: &Path) -> Result<Option<PathBuf>> {

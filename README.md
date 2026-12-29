@@ -4,7 +4,7 @@ Bubblewrap sandbox launcher for `@earendil-works/pi-coding-agent`.
 
 ## Requirements
 
-- Linux with `bubblewrap` supporting `--bind-fd` (verified `--help` support on `bubblewrap 0.13.1`)
+- Linux with working kernel OverlayFS support and `bubblewrap` supporting `--bind-fd` and `--tmp-overlay` (`--help` flag presence alone does not guarantee kernel OverlayFS support; verified flags on `bubblewrap 0.13.1`)
 - `fnm` with a configured `default` Node.js alias (enables `pnpm` via Corepack automatically when absent)
 - For multi-arch installation (`./install.sh`): Rust targets `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` plus a configured musl linker for cross-compilation (e.g. `aarch64-linux-musl-gcc` in `~/.cargo/config.toml`)
 
@@ -12,6 +12,7 @@ Bubblewrap sandbox launcher for `@earendil-works/pi-coding-agent`.
 
 - Mounts `/` read-only (`--ro-bind / /`) and `/dev` via `--dev-bind /dev /dev`.
 - Shares `/tmp` and `/var/tmp` across `pi` instances running in the same canonical working directory via `$XDG_RUNTIME_DIR/pi-tmp/<sha256-prefix>` (`--bind-fd` pinned to the directory inode; the launcher does not remove entries on exit, so their lifetime follows host cleanup policy and the backing filesystem).
+- Mounts `$XDG_CACHE_HOME` (default `$HOME/.cache`) via `--overlay-src` + `--tmp-overlay` so new files and temporary directories created at the cache root stay ephemeral in `tmpfs`, while bind-mounting its existing immediate non-symlink subdirectories discovered at launch time (best-effort snapshot assuming a trusted host cache tree, like other `writable_entries`). If `$XDG_CACHE_HOME` resolves to `/tmp` or `/var/tmp`, the cache overlay is skipped and the per-CWD shared temp mount applies instead; if it lies under a masked path re-exposed by the CWD mask exception, that late CWD bind takes precedence.
 - Masks `$HOME/.gemini` via `--tmpfs` (with a CWD exception when explicitly launched inside `~/.gemini`), and unconditionally masks `$XDG_RUNTIME_DIR/pi-tmp` after all writable/CWD mounts while rejecting launches from inside the shared-tmp root.
 - Reads `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR` from the environment and passes all CLI arguments verbatim to `pi-coding-agent`.
 - Creates required directories and explicit environment-variable override directories if missing, while mounting built-in optional toolchain defaults only when they already exist.

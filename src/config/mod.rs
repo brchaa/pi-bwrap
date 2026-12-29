@@ -171,6 +171,7 @@ impl LaunchCommand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxConfig {
     pub writable_entries: Vec<WritableEntry>,
+    pub cache_overlay: Option<BasePath>,
     pub masked_paths: Vec<BasePath>,
     pub ssh_main_config: PathBuf,
     pub ssh_drop_in_dir: PathBuf,
@@ -187,7 +188,6 @@ impl SandboxConfig {
     pub fn builtin() -> Self {
         Self {
             writable_entries: vec![
-                WritableEntry::under(BaseDir::CacheHome, "", DirCreation::CreateIfMissing),
                 WritableEntry::env_or_under(
                     "YARN_GLOBAL_FOLDER",
                     "cache",
@@ -231,6 +231,7 @@ impl SandboxConfig {
                 WritableEntry::env_optional("UV_PROJECT_ENVIRONMENT", DirCreation::CreateIfMissing),
                 WritableEntry::under(BaseDir::RuntimeDir, "", DirCreation::CreateIfMissing),
             ],
+            cache_overlay: Some(BasePath::new(BaseDir::CacheHome, "")),
             masked_paths: vec![BasePath::new(BaseDir::Home, ".gemini")],
             ssh_main_config: PathBuf::from("/etc/ssh/ssh_config"),
             ssh_drop_in_dir: PathBuf::from("/etc/ssh/ssh_config.d"),

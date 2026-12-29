@@ -179,6 +179,16 @@ fn builtin_config_applies_if_exists_to_defaults_and_create_if_missing_to_explici
         "derived uv path under shared XDG_DATA_HOME must stay IfExists"
     );
 
+    assert!(
+        !default_resolved
+            .iter()
+            .any(|entry| entry.path == std::path::Path::new("/home/tester/.cache")),
+        "CacheHome must be configured via cache_overlay rather than writable_entries"
+    );
+    assert_eq!(
+        cfg.cache_overlay,
+        Some(BasePath::new(BaseDir::CacheHome, ""))
+    );
     assert_eq!(
         cfg.masked_paths,
         vec![BasePath::new(BaseDir::Home, ".gemini")]

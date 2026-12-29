@@ -8,10 +8,13 @@ use std::process::{Child, Command, ExitCode, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::fs::{Access, access};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
-use crate::config::{BaseDir, DirCreation, LaunchCommand, SandboxConfig, WritableEntry};
+use std::os::unix::fs::symlink;
+
+use crate::config::{BaseDir, BasePath, DirCreation, LaunchCommand, SandboxConfig, WritableEntry};
 use crate::runtime::SandboxLauncher;
 
 const WORKER_ROLE: &str = "PI_BWRAP_LIVE_WORKER_ROLE";
@@ -37,6 +40,7 @@ wait_for_file() {
 enum WorkerRole {
     Producer,
     Consumer,
+    CacheOverlay,
 }
 
 impl WorkerRole {
@@ -45,6 +49,7 @@ impl WorkerRole {
         Some(match role.as_str() {
             "producer" => Self::Producer,
             "consumer" => Self::Consumer,
+            "cache-overlay" => Self::CacheOverlay,
             _ => panic!("unknown live worker role: {role}"),
         })
     }
@@ -53,6 +58,14 @@ impl WorkerRole {
         match self {
             Self::Producer => "producer",
             Self::Consumer => "consumer",
+            Self::CacheOverlay => "cache-overlay",
+        }
+    }
+
+    fn cache_overlay(self) -> Option<BasePath> {
+        match self {
+            Self::CacheOverlay => Some(BasePath::new(BaseDir::CacheHome, "")),
+            Self::Producer | Self::Consumer => None,
         }
     }
 
@@ -84,6 +97,26 @@ else
     test ! -e /tmp/probe
 fi
 : > "$PI_BWRAP_LIVE_CONTROL_DIR/consumer-observed"
+"#
+            }
+            Self::CacheOverlay => {
+                r#"
+set -eu
+test "$(cat "$XDG_CACHE_HOME/top-file.txt")" = 'original'
+test "$(cat "$XDG_CACHE_HOME/existing-tool/seed.txt")" = 'seed'
+printf 'persisted\n' > "$XDG_CACHE_HOME/existing-tool/persisted.txt"
+printf 'prep-sibling\n' > "$XDG_CACHE_HOME/prep-created/sibling.txt"
+mkdir -p "$XDG_CACHE_HOME/temp-workspace"
+printf 'scratch\n' > "$XDG_CACHE_HOME/temp-workspace/scratch.txt"
+printf 'ephemeral\n' > "$XDG_CACHE_HOME/new-root-file.txt"
+printf 'modified-in-overlay\n' > "$XDG_CACHE_HOME/top-file.txt"
+test "$(cat "$XDG_CACHE_HOME/top-file.txt")" = 'modified-in-overlay'
+test -L "$XDG_CACHE_HOME/linked-dir"
+test -d "$XDG_CACHE_HOME/linked-dir"
+if [ -w "$XDG_CACHE_HOME/linked-dir" ]; then
+    printf 'should-not-write-outside\n' >&2
+    exit 1
+fi
 "#
             }
         };
@@ -266,20 +299,29 @@ exit 1
     }
 }
 
-fn worker_config(script: String) -> SandboxConfig {
+fn worker_config(role: WorkerRole) -> SandboxConfig {
     let home = PathBuf::from(env::var_os("HOME").expect("live worker HOME"));
-    SandboxConfig {
-        writable_entries: vec![WritableEntry::under(
-            BaseDir::Home,
-            "control",
+    let mut writable_entries = vec![WritableEntry::under(
+        BaseDir::Home,
+        "control",
+        DirCreation::CreateIfMissing,
+    )];
+    if matches!(role, WorkerRole::CacheOverlay) {
+        writable_entries.push(WritableEntry::under(
+            BaseDir::CacheHome,
+            "prep-created/nested",
             DirCreation::CreateIfMissing,
-        )],
+        ));
+    }
+    SandboxConfig {
+        writable_entries,
+        cache_overlay: role.cache_overlay(),
         masked_paths: vec![],
         ssh_main_config: home.join("missing-ssh-config"),
         ssh_drop_in_dir: home.join("missing-ssh-config.d"),
         launch: LaunchCommand::new(
             "/bin/sh",
-            vec![OsString::from("-c"), OsString::from(script)],
+            vec![OsString::from("-c"), OsString::from(role.script())],
         ),
     }
 }
@@ -336,7 +378,7 @@ fn live_worker() {
     let Some(role) = WorkerRole::from_env() else {
         return;
     };
-    let launcher = SandboxLauncher::new(worker_config(role.script()));
+    let launcher = SandboxLauncher::new(worker_config(role));
     let status = launcher.run(&[]).expect("run live sandbox worker");
     assert_eq!(status, ExitCode::SUCCESS);
 }
@@ -351,4 +393,56 @@ fn live_same_cwd_shares_tmp() {
 #[ignore = "requires host Bubblewrap"]
 fn live_different_cwd_isolates_tmp() {
     run_tmp_pair_test(false);
+}
+
+#[test]
+#[ignore = "requires host Bubblewrap"]
+fn live_cache_overlay_persists_existing_subdirs_only() {
+    let sandbox = LiveSandbox::new();
+    let existing_tool = sandbox.cache.join("existing-tool");
+    let visible_ro_target =
+        fs::canonicalize(env!("CARGO_MANIFEST_DIR")).expect("canonical CARGO_MANIFEST_DIR");
+    assert!(
+        !visible_ro_target.starts_with("/tmp") && !visible_ro_target.starts_with("/var/tmp"),
+        "live cache overlay test requires repo checkout outside /tmp and /var/tmp, got {}",
+        visible_ro_target.display()
+    );
+    assert!(
+        access(&visible_ro_target, Access::WRITE_OK).is_ok(),
+        "live cache overlay test requires host-writable checkout so ! -w inside sandbox is non-vacuous"
+    );
+    fs::create_dir_all(&existing_tool).expect("create existing-tool");
+    fs::write(existing_tool.join("seed.txt"), b"seed\n").expect("write seed");
+    fs::write(sandbox.cache.join("top-file.txt"), b"original\n").expect("write top-file");
+    symlink(visible_ro_target, sandbox.cache.join("linked-dir")).expect("symlink ro target");
+
+    let worker = LiveWorker::spawn(
+        &sandbox,
+        "cache-overlay",
+        WorkerRole::CacheOverlay,
+        &sandbox.cwd_a,
+    );
+    worker.finish();
+
+    assert_eq!(
+        fs::read_to_string(existing_tool.join("persisted.txt")).expect("read persisted"),
+        "persisted\n"
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.cache.join("prep-created/sibling.txt"))
+            .expect("read prep-created sibling"),
+        "prep-sibling\n"
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.cache.join("top-file.txt")).expect("read top-file"),
+        "original\n"
+    );
+    assert!(
+        !sandbox.cache.join("temp-workspace").exists(),
+        "new subdirectories under cache root must remain ephemeral in tmpfs"
+    );
+    assert!(
+        !sandbox.cache.join("new-root-file.txt").exists(),
+        "new files under cache root must remain ephemeral in tmpfs"
+    );
 }

@@ -105,6 +105,10 @@ fi
             Self::CwdTree => {
                 r#"
 set -eu
+test "${PWD##*/}" = cwd-a
+printf 'parent\n' > ../parent-file
+mkdir -p ../cwd-b/deep
+printf 'sibling\n' > ../cwd-b/deep/file
 printf 'edited\n' > existing/deep/file
 mkdir -p new/sub/tree
 printf 'new\n' > new/sub/tree/file
@@ -254,8 +258,8 @@ impl LiveSandbox {
         let pnpm_store = root.path().join("pnpm-store");
         let control = home.join("control");
         let bin = root.path().join("bin");
-        let cwd_a = root.path().join("cwd-a");
-        let cwd_b = root.path().join("cwd-b");
+        let cwd_a = root.path().join("workspace/cwd-a");
+        let cwd_b = root.path().join("workspace/cwd-b");
         for dir in [
             &home,
             &runtime,
@@ -434,6 +438,14 @@ fn live_cwd_tree_is_writable_without_granting_external_symlinks() {
         "cache\n"
     );
     assert!(cwd.join("moved-agent").is_dir());
+    assert_eq!(
+        fs::read_to_string(cwd.parent().unwrap().join("parent-file")).unwrap(),
+        "parent\n"
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.cwd_b.join("deep/file")).unwrap(),
+        "sibling\n"
+    );
 }
 
 fn visible_read_only_checkout() -> PathBuf {

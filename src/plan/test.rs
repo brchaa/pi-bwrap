@@ -151,9 +151,102 @@ fn host_env_expands_tilde_only_for_pi_dirs_and_preserves_xdg_values() {
 }
 
 #[test]
-fn masks_win_over_early_cwd_and_overlapping_writable_ancestors_or_equals() {
+fn parent_is_writable_without_changing_cwd_or_binding_the_grandparent() {
+    for (cwd, parent) in [
+        ("/home/tester/src/app", "/home/tester/src"),
+        ("/tmp/projects/app", "/tmp/projects"),
+        ("/var/tmp/projects/app", "/var/tmp/projects"),
+    ] {
+        let sibling = format!("{parent}/sibling");
+        let plan = BwrapPlan::new(
+            PathBuf::from(cwd),
+            TMP_FDS,
+            private_tmp_roots(),
+            vec![],
+            None,
+            vec![PathBuf::from(cwd), PathBuf::from(&sibling)],
+            vec![],
+            vec![],
+            vec![OsString::from("pi")],
+        );
+        let args = as_strings(plan.to_args());
+        let binds: Vec<_> = args.windows(3).filter(|w| w[0] == "--bind").collect();
+        assert_eq!(binds, [["--bind", parent, parent]]);
+        assert_eq!(find_flag_pair(&args, "--chdir", cwd).len(), 1);
+    }
+}
+
+#[test]
+fn root_and_shared_temp_mounts_are_not_exposed_as_writable_parents() {
+    for cwd in ["/", "/home", "/tmp", "/var/tmp", "/tmp/app", "/var/tmp/app"] {
+        let plan = BwrapPlan::new(
+            PathBuf::from(cwd),
+            TMP_FDS,
+            private_tmp_roots(),
+            vec![],
+            None,
+            vec![],
+            vec![],
+            vec![],
+            vec![OsString::from("pi")],
+        );
+        let args = as_strings(plan.to_args());
+        for path in ["/", "/tmp", "/var/tmp", "/var"] {
+            assert!(
+                find_bind_triple(&args, path, path).is_empty(),
+                "{cwd} must not expose {path}"
+            );
+        }
+        if matches!(cwd, "/home" | "/tmp/app" | "/var/tmp/app") {
+            assert_eq!(find_bind_triple(&args, cwd, cwd).len(), 1);
+        }
+        assert_eq!(find_flag_pair(&args, "--chdir", cwd).len(), 1);
+    }
+}
+
+#[test]
+fn masked_root_or_shared_temp_cwd_never_reopens_the_host_root() {
+    for cwd in ["/", "/tmp", "/var/tmp"] {
+        let plan = BwrapPlan::new(
+            PathBuf::from(cwd),
+            TMP_FDS,
+            private_tmp_roots(),
+            vec![PathBuf::from(cwd)],
+            None,
+            vec![],
+            vec![],
+            vec![],
+            vec![OsString::from("pi")],
+        );
+        let args = as_strings(plan.to_args());
+        assert_eq!(find_flag_pair(&args, "--tmpfs", cwd).len(), 1);
+        assert!(find_bind_triple(&args, cwd, cwd).is_empty());
+    }
+}
+
+#[test]
+fn dev_parent_keeps_device_access_and_original_cwd() {
     let plan = BwrapPlan::new(
-        PathBuf::from("/home/tester"),
+        PathBuf::from("/dev/shm"),
+        TMP_FDS,
+        private_tmp_roots(),
+        vec![],
+        None,
+        vec![],
+        vec![],
+        vec![],
+        vec![OsString::from("pi")],
+    );
+    let args = as_strings(plan.to_args());
+    assert!(args.windows(3).any(|w| w == ["--dev-bind", "/dev", "/dev"]));
+    assert!(find_bind_triple(&args, "/dev", "/dev").is_empty());
+    assert_eq!(find_flag_pair(&args, "--chdir", "/dev/shm").len(), 1);
+}
+
+#[test]
+fn masks_win_over_parent_and_overlapping_writable_ancestors_or_equals() {
+    let plan = BwrapPlan::new(
+        PathBuf::from("/home/tester/work"),
         TMP_FDS,
         private_tmp_roots(),
         vec![PathBuf::from("/home/tester/.gemini")],
@@ -184,7 +277,7 @@ fn masks_win_over_early_cwd_and_overlapping_writable_ancestors_or_equals() {
     let home_binds = find_bind_triple(&args, "/home/tester", "/home/tester");
     assert!(
         home_binds.iter().all(|&idx| idx < gemini_mask),
-        "all $HOME binds (CWD or writable ancestor) must precede --tmpfs ~/.gemini"
+        "the parent bind must precede --tmpfs ~/.gemini"
     );
 
     let gemini_writable = find_bind_triple(&args, "/home/tester/.gemini", "/home/tester/.gemini");
@@ -312,6 +405,11 @@ fn cwd_equal_to_or_inside_masked_path_binds_once_after_mask_but_before_shared_tm
         let gemini_mask = find_flag_pair(&args, "--tmpfs", "/home/tester/.gemini")[0];
         let root_mask = find_flag_pair(&args, "--tmpfs", "/home/tester/.gemini/runtime/pi-tmp")[0];
         assert_eq!(cwd_binds.len(), 1, "CWD {cwd} must be bound exactly once");
+        if cwd == "/home/tester/.gemini/runtime" {
+            assert!(
+                find_bind_triple(&args, "/home/tester/.gemini", "/home/tester/.gemini").is_empty()
+            );
+        }
         assert!(
             gemini_mask < cwd_binds[0] && cwd_binds[0] < root_mask,
             "shared-tmp root mask must always follow even a late CWD mask exception"
@@ -322,7 +420,7 @@ fn cwd_equal_to_or_inside_masked_path_binds_once_after_mask_but_before_shared_tm
 #[test]
 fn tmp_overlay_orders_ancestors_before_overlay_descendants_after_and_skips_equal_writable() {
     let plan = BwrapPlan::new(
-        PathBuf::from("/home/tester/work"),
+        PathBuf::from("/home/tester/work/project"),
         TMP_FDS,
         private_tmp_roots(),
         vec![PathBuf::from("/home/tester/.gemini")],
@@ -446,7 +544,7 @@ fn tmp_overlay_skips_temp_roots_and_mounts_temp_descendants_after_shared_tmp() {
 #[test]
 fn cwd_placement_around_tmp_overlays_preserves_overlay_descendants_and_masks() {
     let enclosing_plan = BwrapPlan::new(
-        PathBuf::from("/home/tester"),
+        PathBuf::from("/home/tester/work"),
         TMP_FDS,
         private_tmp_roots(),
         vec![],
@@ -464,7 +562,7 @@ fn cwd_placement_around_tmp_overlays_preserves_overlay_descendants_and_masks() {
     assert!(find_tmp_overlay_quad(&enclosing_args, "/home/tester/.cache").is_empty());
 
     let exact_plan = BwrapPlan::new(
-        PathBuf::from("/home/tester/.cache"),
+        PathBuf::from("/home/tester/.cache/app"),
         TMP_FDS,
         private_tmp_roots(),
         vec![],
@@ -481,12 +579,12 @@ fn cwd_placement_around_tmp_overlays_preserves_overlay_descendants_and_masks() {
     );
     assert!(find_tmp_overlay_quad(&exact_args, "/home/tester/.cache").is_empty());
     assert_eq!(
-        find_flag_pair(&exact_args, "--chdir", "/home/tester/.cache").len(),
+        find_flag_pair(&exact_args, "--chdir", "/home/tester/.cache/app").len(),
         1
     );
 
     let child_plan = BwrapPlan::new(
-        PathBuf::from("/home/tester/.cache/project"),
+        PathBuf::from("/home/tester/.cache/project/app"),
         TMP_FDS,
         private_tmp_roots(),
         vec![PathBuf::from("/home/tester/.cache/project/.gemini")],
@@ -511,7 +609,7 @@ fn cwd_placement_around_tmp_overlays_preserves_overlay_descendants_and_masks() {
     assert!(child_overlay < child_cwd && child_cwd < child_mask);
 
     let tmp_enclosing_plan = BwrapPlan::new(
-        PathBuf::from("/tmp/workspace"),
+        PathBuf::from("/tmp/workspace/app"),
         TMP_FDS,
         private_tmp_roots(),
         vec![],

@@ -109,12 +109,11 @@ pub struct SharedTmpFds {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CwdMount {
+enum WorkspaceMountPlacement {
     BeforeTmp,
     AfterTmpBeforeOverlays,
     AfterOverlaysBeforeMasks,
-    AfterMasks,
-    CoveredByMount,
+    Skip,
 }
 
 /// Resolved `bwrap` mount, environment, and command plan (requires Bubblewrap with `--bind-fd`
@@ -125,11 +124,10 @@ enum CwdMount {
 ///   ancestors (`/` or `/var`); targets equal to `/tmp` or `/var/tmp` are skipped so host temp
 ///   roots cannot replace the per-CWD shared mount. Strict descendants of `/tmp` or `/var/tmp`
 ///   are mounted after the shared temp mounts.
-/// - The writable CWD tree takes precedence over cache overlays and redundant writable
-///   binds within it. A CWD below an overlay is bound after that overlay.
-/// - Configured `masked_paths` (`--tmpfs`, e.g. `~/.gemini`) are emitted after
-///   `tmp_overlay_dir`, all `writable_dirs`, and any CWD outside or enclosing them. Only a CWD
-///   equal to or inside a configured mask is bound after `masked_paths`.
+/// - The workspace normally covers the parent of the physical CWD and its descendants.
+///   It replaces nested writable binds and cache overlays, but follows any enclosing overlay.
+/// - Configured masks follow workspace mounts. Only the original CWD can be re-exposed
+///   inside a mask, never its siblings.
 /// - Private shared temporary roots are masked via `--tmpfs`
 ///   unconditionally after all overlay, writable, and CWD binds, so neither writable roots nor a
 ///   CWD mask exception can re-expose the host shared-tmp namespace.
@@ -161,9 +159,10 @@ impl BwrapPlan {
     ) -> Self {
         let tmp_overlay_dir =
             tmp_overlay_dir.filter(|dir| Self::use_cache_overlay(&physical_cwd, dir));
+        let root = Self::workspace_root(&physical_cwd);
         let writable_dirs = writable_dirs
             .into_iter()
-            .filter(|dir| !Self::covered_by_cwd(&physical_cwd, dir))
+            .filter(|dir| !Self::covered_by_workspace(root, dir))
             .collect();
         Self {
             physical_cwd,
@@ -181,13 +180,14 @@ impl BwrapPlan {
     /// Builds the ordered argument list passed to `bwrap`.
     pub fn to_args(&self) -> Vec<OsString> {
         let mut args = Vec::new();
-        let cwd_mount = self.cwd_mount_placement();
+        let root = Self::workspace_root(&self.physical_cwd);
+        let placement = self.workspace_mount_placement(root);
 
         Self::push_pair(&mut args, "--ro-bind", "/", "/");
         Self::push_pair(&mut args, "--dev-bind", "/dev", "/dev");
 
-        if cwd_mount == CwdMount::BeforeTmp {
-            Self::push_bind(&mut args, &self.physical_cwd, &self.physical_cwd);
+        if placement == WorkspaceMountPlacement::BeforeTmp {
+            Self::push_bind(&mut args, root, root);
         }
 
         for dir in &self.writable_dirs {
@@ -230,8 +230,8 @@ impl BwrapPlan {
             }
         }
 
-        if cwd_mount == CwdMount::AfterTmpBeforeOverlays {
-            Self::push_bind(&mut args, &self.physical_cwd, &self.physical_cwd);
+        if placement == WorkspaceMountPlacement::AfterTmpBeforeOverlays {
+            Self::push_bind(&mut args, root, root);
         }
 
         if let Some(dir) = &self.tmp_overlay_dir
@@ -249,8 +249,8 @@ impl BwrapPlan {
             }
         }
 
-        if cwd_mount == CwdMount::AfterOverlaysBeforeMasks {
-            Self::push_bind(&mut args, &self.physical_cwd, &self.physical_cwd);
+        if placement == WorkspaceMountPlacement::AfterOverlaysBeforeMasks {
+            Self::push_bind(&mut args, root, root);
         }
 
         for masked in &self.masked_paths {
@@ -258,7 +258,7 @@ impl BwrapPlan {
             args.push(masked.as_os_str().to_os_string());
         }
 
-        if cwd_mount == CwdMount::AfterMasks {
+        if !Self::is_reserved_root(&self.physical_cwd) && self.is_masked(&self.physical_cwd) {
             Self::push_bind(&mut args, &self.physical_cwd, &self.physical_cwd);
         }
 
@@ -285,37 +285,48 @@ impl BwrapPlan {
         path == Path::new("/tmp") || path == Path::new("/var/tmp")
     }
 
-    pub(crate) fn use_cache_overlay(cwd: &Path, dir: &Path) -> bool {
-        !Self::is_temp_root(dir) && !Self::covered_by_cwd(cwd, dir)
+    fn is_reserved_root(path: &Path) -> bool {
+        path == Path::new("/") || Self::is_temp_root(path)
     }
 
-    fn covered_by_cwd(cwd: &Path, dir: &Path) -> bool {
-        dir.starts_with(cwd)
+    fn workspace_root(cwd: &Path) -> &Path {
+        if Self::is_reserved_root(cwd) {
+            return cwd;
+        }
+        cwd.parent()
+            .filter(|parent| !Self::is_reserved_root(parent))
+            .unwrap_or(cwd)
+    }
+
+    pub(crate) fn use_cache_overlay(cwd: &Path, dir: &Path) -> bool {
+        !Self::is_temp_root(dir) && !Self::covered_by_workspace(Self::workspace_root(cwd), dir)
+    }
+
+    fn covered_by_workspace(root: &Path, dir: &Path) -> bool {
+        !Self::is_reserved_root(root)
+            && dir.starts_with(root)
             && !["/tmp", "/var/tmp"]
                 .iter()
-                .any(|root| Path::new(root).starts_with(cwd) && dir.starts_with(root))
+                .any(|tmp| Path::new(tmp).starts_with(root) && dir.starts_with(tmp))
     }
 
-    fn cwd_mount_placement(&self) -> CwdMount {
-        if Self::is_temp_root(&self.physical_cwd) {
-            return CwdMount::CoveredByMount;
-        }
-        if self
-            .masked_paths
+    fn is_masked(&self, path: &Path) -> bool {
+        self.masked_paths
             .iter()
-            .any(|masked| self.physical_cwd.starts_with(masked))
-        {
-            return CwdMount::AfterMasks;
+            .any(|masked| path.starts_with(masked))
+    }
+
+    fn workspace_mount_placement(&self, root: &Path) -> WorkspaceMountPlacement {
+        if Self::is_reserved_root(root) || root == Path::new("/dev") || self.is_masked(root) {
+            return WorkspaceMountPlacement::Skip;
         }
-        if !Self::is_strict_temp_ancestor(&self.physical_cwd)
-            && self.is_strict_overlay_descendant(&self.physical_cwd)
-        {
-            return CwdMount::AfterOverlaysBeforeMasks;
+        if !Self::is_strict_temp_ancestor(root) && self.is_strict_overlay_descendant(root) {
+            return WorkspaceMountPlacement::AfterOverlaysBeforeMasks;
         }
-        if self.physical_cwd.starts_with("/tmp") || self.physical_cwd.starts_with("/var/tmp") {
-            return CwdMount::AfterTmpBeforeOverlays;
+        if root.starts_with("/tmp") || root.starts_with("/var/tmp") {
+            return WorkspaceMountPlacement::AfterTmpBeforeOverlays;
         }
-        CwdMount::BeforeTmp
+        WorkspaceMountPlacement::BeforeTmp
     }
 
     fn is_overlay_or_descendant(&self, path: &Path) -> bool {

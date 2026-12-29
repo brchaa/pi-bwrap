@@ -125,14 +125,11 @@ enum CwdMount {
 ///   ancestors (`/` or `/var`); targets equal to `/tmp` or `/var/tmp` are skipped so host temp
 ///   roots cannot replace the per-CWD shared mount. Strict descendants of `/tmp` or `/var/tmp`
 ///   are mounted after the shared temp mounts.
-/// - An active `tmp_overlay_dir` (`--overlay-src <dir> --tmp-overlay <dir>`) wins over ancestor
-///   or equal `writable_dirs` and over an equal or enclosing CWD outside configured masks, while
-///   strict-descendant `writable_dirs` and a strict-descendant CWD (except temp ancestors) are
-///   bound after the overlay.
+/// - The writable CWD tree takes precedence over cache overlays and redundant writable
+///   binds within it. A CWD below an overlay is bound after that overlay.
 /// - Configured `masked_paths` (`--tmpfs`, e.g. `~/.gemini`) are emitted after
 ///   `tmp_overlay_dir`, all `writable_dirs`, and any CWD outside or enclosing them. Only a CWD
-///   equal to or inside a configured mask is bound after `masked_paths`, which also re-exposes
-///   any `tmp_overlay_dir` inside that masked CWD subtree.
+///   equal to or inside a configured mask is bound after `masked_paths`.
 /// - Private shared temporary roots are masked via `--tmpfs`
 ///   unconditionally after all overlay, writable, and CWD binds, so neither writable roots nor a
 ///   CWD mask exception can re-expose the host shared-tmp namespace.
@@ -162,12 +159,18 @@ impl BwrapPlan {
         env_overrides: Vec<(OsString, OsString)>,
         command: Vec<OsString>,
     ) -> Self {
+        let tmp_overlay_dir =
+            tmp_overlay_dir.filter(|dir| Self::use_cache_overlay(&physical_cwd, dir));
+        let writable_dirs = writable_dirs
+            .into_iter()
+            .filter(|dir| !Self::covered_by_cwd(&physical_cwd, dir))
+            .collect();
         Self {
             physical_cwd,
             shared_tmp_fds,
             private_tmp_roots,
             masked_paths: Self::dedup_paths(masked_paths),
-            tmp_overlay_dir: tmp_overlay_dir.filter(|dir| !Self::is_temp_root(dir)),
+            tmp_overlay_dir,
             writable_dirs: Self::dedup_shallowest_first(writable_dirs),
             ssh_binds,
             env_overrides,
@@ -278,8 +281,19 @@ impl BwrapPlan {
         args
     }
 
-    pub(crate) fn is_temp_root(path: &Path) -> bool {
+    fn is_temp_root(path: &Path) -> bool {
         path == Path::new("/tmp") || path == Path::new("/var/tmp")
+    }
+
+    pub(crate) fn use_cache_overlay(cwd: &Path, dir: &Path) -> bool {
+        !Self::is_temp_root(dir) && !Self::covered_by_cwd(cwd, dir)
+    }
+
+    fn covered_by_cwd(cwd: &Path, dir: &Path) -> bool {
+        dir.starts_with(cwd)
+            && !["/tmp", "/var/tmp"]
+                .iter()
+                .any(|root| Path::new(root).starts_with(cwd) && dir.starts_with(root))
     }
 
     fn cwd_mount_placement(&self) -> CwdMount {
@@ -293,9 +307,6 @@ impl BwrapPlan {
         {
             return CwdMount::AfterMasks;
         }
-        if self.is_exact_overlay(&self.physical_cwd) {
-            return CwdMount::CoveredByMount;
-        }
         if !Self::is_strict_temp_ancestor(&self.physical_cwd)
             && self.is_strict_overlay_descendant(&self.physical_cwd)
         {
@@ -305,12 +316,6 @@ impl BwrapPlan {
             return CwdMount::AfterTmpBeforeOverlays;
         }
         CwdMount::BeforeTmp
-    }
-
-    fn is_exact_overlay(&self, path: &Path) -> bool {
-        self.tmp_overlay_dir
-            .as_deref()
-            .is_some_and(|overlay| path == overlay)
     }
 
     fn is_overlay_or_descendant(&self, path: &Path) -> bool {

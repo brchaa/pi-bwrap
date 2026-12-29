@@ -41,6 +41,7 @@ enum WorkerRole {
     Producer,
     Consumer,
     CacheOverlay,
+    CwdTree,
 }
 
 impl WorkerRole {
@@ -50,6 +51,7 @@ impl WorkerRole {
             "producer" => Self::Producer,
             "consumer" => Self::Consumer,
             "cache-overlay" => Self::CacheOverlay,
+            "cwd-tree" => Self::CwdTree,
             _ => panic!("unknown live worker role: {role}"),
         })
     }
@@ -59,12 +61,13 @@ impl WorkerRole {
             Self::Producer => "producer",
             Self::Consumer => "consumer",
             Self::CacheOverlay => "cache-overlay",
+            Self::CwdTree => "cwd-tree",
         }
     }
 
     fn cache_overlay(self) -> Option<BasePath> {
         match self {
-            Self::CacheOverlay => Some(BasePath::new(BaseDir::CacheHome, "")),
+            Self::CacheOverlay | Self::CwdTree => Some(BasePath::new(BaseDir::CacheHome, "")),
             Self::Producer | Self::Consumer => None,
         }
     }
@@ -97,6 +100,18 @@ else
     test ! -e /tmp/probe
 fi
 : > "$PI_BWRAP_LIVE_CONTROL_DIR/consumer-observed"
+"#
+            }
+            Self::CwdTree => {
+                r#"
+set -eu
+printf 'edited\n' > existing/deep/file
+mkdir -p new/sub/tree
+printf 'new\n' > new/sub/tree/file
+printf 'cache\n' > "$XDG_CACHE_HOME/new-file"
+mv agent moved-agent
+test -d external
+test ! -w external
 "#
             }
             Self::CacheOverlay => {
@@ -397,20 +412,51 @@ fn live_different_cwd_isolates_tmp() {
 
 #[test]
 #[ignore = "requires host Bubblewrap"]
-fn live_cache_overlay_persists_existing_subdirs_only() {
-    let sandbox = LiveSandbox::new();
-    let existing_tool = sandbox.cache.join("existing-tool");
+fn live_cwd_tree_is_writable_without_granting_external_symlinks() {
+    let mut sandbox = LiveSandbox::new();
+    let cwd = &sandbox.cwd_a;
+    sandbox.agent = cwd.join("agent");
+    sandbox.cache = cwd.join("cache");
+    fs::create_dir_all(cwd.join("existing/deep")).unwrap();
+    fs::write(cwd.join("existing/deep/file"), "original").unwrap();
+    symlink(visible_read_only_checkout(), cwd.join("external")).unwrap();
+    LiveWorker::spawn(&sandbox, "cwd-tree", WorkerRole::CwdTree, cwd).finish();
+    assert_eq!(
+        fs::read_to_string(cwd.join("existing/deep/file")).unwrap(),
+        "edited\n"
+    );
+    assert_eq!(
+        fs::read_to_string(cwd.join("new/sub/tree/file")).unwrap(),
+        "new\n"
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.cache.join("new-file")).unwrap(),
+        "cache\n"
+    );
+    assert!(cwd.join("moved-agent").is_dir());
+}
+
+fn visible_read_only_checkout() -> PathBuf {
     let visible_ro_target =
         fs::canonicalize(env!("CARGO_MANIFEST_DIR")).expect("canonical CARGO_MANIFEST_DIR");
     assert!(
         !visible_ro_target.starts_with("/tmp") && !visible_ro_target.starts_with("/var/tmp"),
-        "live cache overlay test requires repo checkout outside /tmp and /var/tmp, got {}",
+        "live symlink tests require repo checkout outside /tmp and /var/tmp, got {}",
         visible_ro_target.display()
     );
     assert!(
         access(&visible_ro_target, Access::WRITE_OK).is_ok(),
-        "live cache overlay test requires host-writable checkout so ! -w inside sandbox is non-vacuous"
+        "live symlink tests require a host-writable checkout"
     );
+    visible_ro_target
+}
+
+#[test]
+#[ignore = "requires host Bubblewrap"]
+fn live_cache_overlay_persists_existing_subdirs_only() {
+    let sandbox = LiveSandbox::new();
+    let existing_tool = sandbox.cache.join("existing-tool");
+    let visible_ro_target = visible_read_only_checkout();
     fs::create_dir_all(&existing_tool).expect("create existing-tool");
     fs::write(existing_tool.join("seed.txt"), b"seed\n").expect("write seed");
     fs::write(sandbox.cache.join("top-file.txt"), b"original\n").expect("write top-file");

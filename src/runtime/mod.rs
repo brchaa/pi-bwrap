@@ -84,7 +84,7 @@ impl SandboxLauncher {
             let path = spec.resolve(&host_env);
             let overlay_dir = Self::materialize_dir(&path, DirCreation::CreateIfMissing)?
                 .expect("CreateIfMissing always produces a canonical directory");
-            if !BwrapPlan::is_temp_root(&overlay_dir) {
+            if BwrapPlan::use_cache_overlay(host_env.physical_cwd(), &overlay_dir) {
                 writable_dirs.extend(Self::collect_existing_subdirs(&overlay_dir)?);
                 tmp_overlay_dir = Some(overlay_dir);
             }

@@ -188,17 +188,14 @@ fn masks_win_over_early_cwd_and_overlapping_writable_ancestors_or_equals() {
     );
 
     let gemini_writable = find_bind_triple(&args, "/home/tester/.gemini", "/home/tester/.gemini");
-    assert!(
-        gemini_writable.iter().all(|&idx| idx < gemini_mask),
-        "equal writable bind must precede --tmpfs ~/.gemini so mask wins"
-    );
+    assert!(gemini_writable.is_empty());
 
     let agent_binds = find_bind_triple(&args, "/home/tester/.pi/agent", "/home/tester/.pi/agent");
-    assert_eq!(
-        agent_binds.len(),
-        1,
-        "duplicate writable dirs must be deduplicated"
+    assert!(
+        agent_binds.is_empty(),
+        "a child bind would block directory renames"
     );
+    assert_eq!(home_binds.len(), 1);
 
     for root in private_tmp_roots() {
         assert!(gemini_mask < find_flag_pair(&args, "--tmpfs", root.to_str().unwrap())[0]);
@@ -380,6 +377,29 @@ fn tmp_overlay_orders_ancestors_before_overlay_descendants_after_and_skips_equal
 }
 
 #[test]
+fn cwd_above_shared_tmp_does_not_cover_paths_inside_it() {
+    let plan = BwrapPlan::new(
+        PathBuf::from("/var"),
+        TMP_FDS,
+        private_tmp_roots(),
+        vec![],
+        Some(PathBuf::from("/var/tmp/cache")),
+        vec![
+            PathBuf::from("/var/tmp/agent"),
+            PathBuf::from("/var/lib/project"),
+        ],
+        vec![],
+        vec![],
+        vec![OsString::from("pi")],
+    );
+    let args = as_strings(plan.to_args());
+    let tmp = find_bind_fd_triple(&args, TMP_FDS.var_tmp_fd, "/var/tmp")[0];
+    assert!(tmp < find_bind_triple(&args, "/var/tmp/agent", "/var/tmp/agent")[0]);
+    assert!(tmp < find_tmp_overlay_quad(&args, "/var/tmp/cache")[0]);
+    assert!(find_bind_triple(&args, "/var/lib/project", "/var/lib/project").is_empty());
+}
+
+#[test]
 fn tmp_overlay_skips_temp_roots_and_mounts_temp_descendants_after_shared_tmp() {
     for temp_root in ["/tmp", "/var/tmp"] {
         let plan = BwrapPlan::new(
@@ -437,9 +457,11 @@ fn cwd_placement_around_tmp_overlays_preserves_overlay_descendants_and_masks() {
         vec![OsString::from("pi")],
     );
     let enclosing_args = as_strings(enclosing_plan.to_args());
-    let home_cwd = find_bind_triple(&enclosing_args, "/home/tester", "/home/tester")[0];
-    let cache_overlay = find_tmp_overlay_quad(&enclosing_args, "/home/tester/.cache")[0];
-    assert!(home_cwd < cache_overlay);
+    assert_eq!(
+        find_bind_triple(&enclosing_args, "/home/tester", "/home/tester").len(),
+        1
+    );
+    assert!(find_tmp_overlay_quad(&enclosing_args, "/home/tester/.cache").is_empty());
 
     let exact_plan = BwrapPlan::new(
         PathBuf::from("/home/tester/.cache"),
@@ -453,14 +475,11 @@ fn cwd_placement_around_tmp_overlays_preserves_overlay_descendants_and_masks() {
         vec![OsString::from("pi")],
     );
     let exact_args = as_strings(exact_plan.to_args());
-    assert!(
-        find_bind_triple(&exact_args, "/home/tester/.cache", "/home/tester/.cache").is_empty(),
-        "CWD equal to an active overlay must not emit a shadowed --bind"
-    );
     assert_eq!(
-        find_tmp_overlay_quad(&exact_args, "/home/tester/.cache").len(),
+        find_bind_triple(&exact_args, "/home/tester/.cache", "/home/tester/.cache").len(),
         1
     );
+    assert!(find_tmp_overlay_quad(&exact_args, "/home/tester/.cache").is_empty());
     assert_eq!(
         find_flag_pair(&exact_args, "--chdir", "/home/tester/.cache").len(),
         1
@@ -505,8 +524,8 @@ fn cwd_placement_around_tmp_overlays_preserves_overlay_descendants_and_masks() {
     let tmp_enclosing_args = as_strings(tmp_enclosing_plan.to_args());
     let tmp_bind = find_bind_fd_triple(&tmp_enclosing_args, TMP_FDS.tmp_fd, "/tmp")[0];
     let tmp_cwd = find_bind_triple(&tmp_enclosing_args, "/tmp/workspace", "/tmp/workspace")[0];
-    let nested_overlay = find_tmp_overlay_quad(&tmp_enclosing_args, "/tmp/workspace/cache")[0];
-    assert!(tmp_bind < tmp_cwd && tmp_cwd < nested_overlay);
+    assert!(find_tmp_overlay_quad(&tmp_enclosing_args, "/tmp/workspace/cache").is_empty());
+    assert!(tmp_bind < tmp_cwd);
 
     let masked_cwd_plan = BwrapPlan::new(
         PathBuf::from("/home/tester/.gemini"),
@@ -520,7 +539,7 @@ fn cwd_placement_around_tmp_overlays_preserves_overlay_descendants_and_masks() {
         vec![OsString::from("pi")],
     );
     let masked_cwd_args = as_strings(masked_cwd_plan.to_args());
-    let masked_overlay = find_tmp_overlay_quad(&masked_cwd_args, "/home/tester/.gemini/cache")[0];
+    assert!(find_tmp_overlay_quad(&masked_cwd_args, "/home/tester/.gemini/cache").is_empty());
     let gemini_mask = find_flag_pair(&masked_cwd_args, "--tmpfs", "/home/tester/.gemini")[0];
     let late_cwd = find_bind_triple(
         &masked_cwd_args,
@@ -528,7 +547,7 @@ fn cwd_placement_around_tmp_overlays_preserves_overlay_descendants_and_masks() {
         "/home/tester/.gemini",
     )[0];
     assert!(
-        masked_overlay < gemini_mask && gemini_mask < late_cwd,
-        "masked CWD exception binds after both the overlay and mask"
+        gemini_mask < late_cwd,
+        "masked CWD exception binds after the mask"
     );
 }

@@ -143,6 +143,14 @@ fn builtin_config_applies_if_exists_to_defaults_and_create_if_missing_to_explici
         );
     }
 
+    assert!(
+        default_resolved.contains(&ResolvedWritable {
+            path: PathBuf::from("/home/tester/.serena"),
+            creation: DirCreation::CreateIfMissing,
+        }),
+        "~/.serena must always resolve as a writable bind"
+    );
+
     let override_env = env_with(&[
         ("CARGO_HOME", "/custom/cargo"),
         ("RUSTUP_HOME", "/custom/rustup"),

@@ -211,6 +211,7 @@ impl SandboxConfig {
                 ),
                 WritableEntry::under(BaseDir::Home, ".m2/repository", DirCreation::IfExists),
                 WritableEntry::under(BaseDir::Home, ".m2/wrapper", DirCreation::IfExists),
+                WritableEntry::under(BaseDir::Home, ".serena", DirCreation::CreateIfMissing),
                 WritableEntry::under(BaseDir::DataHome, "uv", DirCreation::IfExists),
                 WritableEntry::env_or_under(
                     "XDG_BIN_HOME",

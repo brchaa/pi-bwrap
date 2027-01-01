@@ -18,6 +18,7 @@ Bubblewrap sandbox launcher for `@earendil-works/pi-coding-agent`.
 - Mounts `$XDG_CACHE_HOME` (default `$HOME/.cache`) via `--overlay-src` + `--tmp-overlay` so new files and temporary directories created at the cache root stay ephemeral in `tmpfs`, while bind-mounting its existing immediate non-symlink subdirectories discovered at launch time (best-effort snapshot assuming a trusted host cache tree, like other `writable_entries`). Skips the overlay when the writable workspace covers the cache directory, so writes there persist on the host. For `/tmp` or `/var/tmp` itself, the per-CWD shared temp mount applies instead.
 - Masks `$HOME/.gemini` via `--tmpfs` (with a CWD exception when explicitly launched inside `~/.gemini`), and masks the private shared-temp roots after all writable/CWD mounts. Launching from inside those roots is refused.
 - Reads `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR` from the environment and passes all CLI arguments verbatim to `pi-coding-agent`.
+- Sets `AGY_ACP_CLI` to the absolute path of the first executable `agy` on the host `PATH`. If `PATH` is unset or empty, or no executable is found, the inherited value is left unchanged.
 - Creates required directories and explicit environment-variable override directories if missing, while mounting built-in optional toolchain defaults only when they already exist.
 
 ## Install

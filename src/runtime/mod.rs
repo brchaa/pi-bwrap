@@ -12,6 +12,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus};
 
+use rustix::fs::{Access, access};
 use rustix::process::{geteuid, getuid};
 use snafu::{FromString, OptionExt, ResultExt, Whatever, whatever};
 
@@ -46,6 +47,9 @@ impl SandboxLauncher {
 
         let mut writable_dirs = Vec::new();
         let mut env_overrides = vec![(OsString::from("TMPDIR"), OsString::from("/tmp"))];
+        if let Some(agy) = Self::find_agy(&host_env) {
+            env_overrides.push((OsString::from("AGY_ACP_CLI"), agy.into_os_string()));
+        }
 
         let agent_dir = Self::materialize_dir(&host_env.agent_dir(), DirCreation::CreateIfMissing)?
             .expect("CreateIfMissing always produces a canonical directory");
@@ -174,6 +178,12 @@ impl SandboxLauncher {
         let uid = getuid().as_raw();
 
         Ok(HostEnv::new(home, uid, physical_cwd, vars))
+    }
+
+    fn find_agy(host_env: &HostEnv) -> Option<PathBuf> {
+        env::split_paths(host_env.non_empty_var("PATH")?)
+            .map(|dir| host_env.physical_cwd().join(dir).join("agy"))
+            .find(|path| path.is_file() && access(path, Access::EXEC_OK).is_ok())
     }
 
     /// Resolves a writable directory according to `creation`.

@@ -11,6 +11,7 @@ use rustix::process::geteuid;
 use tempfile::TempDir;
 
 use crate::config::DirCreation;
+use crate::plan::HostEnv;
 use crate::runtime::SandboxLauncher;
 use crate::runtime::shared_tmp::SharedTmpDir;
 use crate::runtime::ssh_config::SshConfigDropIn;
@@ -284,6 +285,47 @@ fn collect_existing_subdirs_returns_sorted_real_directories_and_skips_symlinks_a
         subdirs,
         vec![canonical_dir.join("alpha"), canonical_dir.join("zeta")]
     );
+}
+
+#[test]
+fn find_agy_uses_the_first_executable_in_path_as_an_absolute_path() {
+    let dir = TempDir::new().expect("temp cwd");
+    let cwd = dir.path();
+    fs::create_dir_all(cwd.join("first/agy")).expect("directory named agy");
+    fs::write(cwd.join("agy"), b"not executable").expect("non-executable file");
+    let bin = cwd.join("bin");
+    fs::create_dir(&bin).expect("bin directory");
+    let path = std::env::join_paths([Path::new("first"), cwd, Path::new("bin"), Path::new("last")])
+        .expect("test PATH");
+    let env = HostEnv::new(
+        cwd.to_path_buf(),
+        1000,
+        cwd.to_path_buf(),
+        [(OsString::from("PATH"), path)].into(),
+    );
+    assert_eq!(SandboxLauncher::find_agy(&env), None);
+
+    write_executable_script(&bin.join("agy"), "#!/bin/sh\nexit 0\n");
+    fs::create_dir(cwd.join("last")).expect("last directory");
+    symlink(bin.join("agy"), cwd.join("last/agy")).expect("second executable");
+    assert_eq!(SandboxLauncher::find_agy(&env), Some(bin.join("agy")));
+}
+
+#[test]
+fn find_agy_skips_unset_or_empty_path_but_honors_empty_components() {
+    let dir = TempDir::new().expect("temp cwd");
+    let cwd = dir.path();
+    write_executable_script(&cwd.join("agy"), "#!/bin/sh\nexit 0\n");
+    let lookup = |path: Option<&str>| {
+        let vars = path
+            .map(|value| (OsString::from("PATH"), OsString::from(value)))
+            .into_iter()
+            .collect();
+        SandboxLauncher::find_agy(&HostEnv::new(cwd.into(), 1000, cwd.into(), vars))
+    };
+    assert_eq!(lookup(None), None);
+    assert_eq!(lookup(Some("")), None);
+    assert_eq!(lookup(Some(":")), Some(cwd.join("agy")));
 }
 
 #[test]

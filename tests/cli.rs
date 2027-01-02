@@ -50,13 +50,14 @@ fn missing_original_does_not_relaunch_the_wrapper() {
 }
 
 #[test]
-fn pi_reports_the_first_store_query_error_without_running_corepack_or_retrying() {
+fn pi_reports_the_first_store_query_error_without_retrying() {
     let root = TempDir::new().unwrap();
     let dir = root.path();
     executable(
         &dir.join("fnm"),
         r#"#!/bin/sh
 printf '%s\n' "$*" >> "$HOME/calls"
+printf '%s\n' "$COREPACK_ENABLE_PROJECT_SPEC" > "$HOME/corepack"
 printf 'store unavailable\n' >&2
 exit 42
 "#,
@@ -74,6 +75,7 @@ exit 42
         fs::read_to_string(dir.join("calls")).unwrap(),
         "exec --using default pnpm store path\n"
     );
+    assert_eq!(fs::read_to_string(dir.join("corepack")).unwrap(), "0\n");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("42") && stderr.contains("store unavailable"),
@@ -162,8 +164,13 @@ fn live_targets_share_tmp_but_not_application_writes() {
         &bin.join("fnm"),
         r#"#!/bin/sh
 set -eu
-if [ "$5" = store ]; then printf '%s\n' "$HOME/store"; exit 0; fi
+if [ "$5" = store ]; then
+    test "$COREPACK_ENABLE_PROJECT_SPEC" = 0
+    printf '%s\n' "$HOME/store"
+    exit 0
+fi
 test "$5" = dlx
+test "$COREPACK_ENABLE_PROJECT_SPEC" = 0
 test "$9" = @earendil-works/pi-coding-agent
 test "$AGY_ACP_CLI" = "${0%/*}/agy"
 test ! -e "$HOME/.gemini/seed"

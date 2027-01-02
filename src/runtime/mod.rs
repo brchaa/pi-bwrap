@@ -26,6 +26,9 @@ use crate::runtime::ssh_config::SshConfigDropIn;
 /// Result alias for host runtime orchestration.
 pub type Result<T> = std::result::Result<T, Whatever>;
 
+/// Lets pnpm run without Corepack honoring the working project's `packageManager` declaration.
+const COREPACK_PROJECT_SPEC_OFF: (&str, &str) = ("COREPACK_ENABLE_PROJECT_SPEC", "0");
+
 /// Orchestrates host preparation, handle lifecycles, and `bwrap` execution.
 pub struct SandboxLauncher {
     config: SandboxConfig,
@@ -174,6 +177,10 @@ impl SandboxLauncher {
         writable_dirs: &mut Vec<PathBuf>,
         env_overrides: &mut Vec<(OsString, OsString)>,
     ) -> Result<()> {
+        env_overrides.push((
+            OsString::from(COREPACK_PROJECT_SPEC_OFF.0),
+            OsString::from(COREPACK_PROJECT_SPEC_OFF.1),
+        ));
         if let Some(agy) = Self::find_agent(host_env, OsStr::new("agy")) {
             env_overrides.push((OsString::from("AGY_ACP_CLI"), agy.into_os_string()));
         }
@@ -288,6 +295,7 @@ impl SandboxLauncher {
         const QUERY: &str = "`fnm exec --using default pnpm store path`";
         let output = Command::new("fnm")
             .args(["exec", "--using", "default", "pnpm", "store", "path"])
+            .env(COREPACK_PROJECT_SPEC_OFF.0, COREPACK_PROJECT_SPEC_OFF.1)
             .output()
             .with_whatever_context(|_| format!("failed to execute {QUERY}"))?;
         if !output.status.success() {

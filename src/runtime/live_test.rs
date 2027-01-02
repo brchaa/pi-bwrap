@@ -311,11 +311,14 @@ impl LiveSandbox {
         fs::write(
             &fnm,
             r#"#!/bin/sh
+set -eu
 if [ "$4" = 'pnpm' ] && [ "$5" = 'store' ] && [ "$6" = 'path' ]; then
+    test "$COREPACK_ENABLE_PROJECT_SPEC" = 0
     printf '%s\n' "$BUBBLENT_LIVE_PNPM_STORE"
     exit 0
 fi
 if [ "$5" = 'dlx' ] && [ "$9" = '@earendil-works/pi-coding-agent' ]; then
+    test "$COREPACK_ENABLE_PROJECT_SPEC" = 0
     shift 9
     exec "$@"
 fi

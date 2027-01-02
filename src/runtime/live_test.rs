@@ -1,5 +1,5 @@
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
@@ -42,6 +42,7 @@ enum WorkerRole {
     Consumer,
     CacheOverlay,
     CwdTree,
+    SandboxEnvDirs,
 }
 
 impl WorkerRole {
@@ -52,6 +53,7 @@ impl WorkerRole {
             "consumer" => Self::Consumer,
             "cache-overlay" => Self::CacheOverlay,
             "cwd-tree" => Self::CwdTree,
+            "sandbox-env-dirs" => Self::SandboxEnvDirs,
             _ => panic!("unknown live worker role: {role}"),
         })
     }
@@ -62,13 +64,14 @@ impl WorkerRole {
             Self::Consumer => "consumer",
             Self::CacheOverlay => "cache-overlay",
             Self::CwdTree => "cwd-tree",
+            Self::SandboxEnvDirs => "sandbox-env-dirs",
         }
     }
 
     fn cache_overlay(self) -> Option<BasePath> {
         match self {
             Self::CacheOverlay | Self::CwdTree => Some(BasePath::new(BaseDir::CacheHome, "")),
-            Self::Producer | Self::Consumer => None,
+            Self::Producer | Self::Consumer | Self::SandboxEnvDirs => None,
         }
     }
 
@@ -140,6 +143,20 @@ if [ -w "$XDG_CACHE_HOME/linked-dir" ]; then
 fi
 "#
             }
+            Self::SandboxEnvDirs => {
+                r#"
+set -eu
+test "$ANSIBLE_LOCAL_TEMP" = '/tmp/ansible-tmp'
+test "$ANSIBLE_PERSISTENT_CONTROL_PATH_DIR" = '/tmp/ansible-pc'
+test "$ANSIBLE_SSH_CONTROL_PATH_DIR" = "$HOME/custom-ansible-cp"
+mkdir -p "$ANSIBLE_LOCAL_TEMP/run" "$ANSIBLE_PERSISTENT_CONTROL_PATH_DIR"
+printf 'local-tmp\n' > "$ANSIBLE_LOCAL_TEMP/run/probe"
+printf 'pc\n' > "$ANSIBLE_PERSISTENT_CONTROL_PATH_DIR/probe"
+printf 'cp-override\n' > "$ANSIBLE_SSH_CONTROL_PATH_DIR/probe"
+test ! -e "$HOME/.ansible"
+test ! -e "./~"
+"#
+            }
         };
         format!("{WAIT_FOR_FILE}\n{body}")
     }
@@ -152,37 +169,51 @@ struct LiveWorker {
 
 impl LiveWorker {
     fn spawn(sandbox: &LiveSandbox, name: &'static str, role: WorkerRole, cwd: &Path) -> Self {
+        Self::spawn_with_env(sandbox, name, role, cwd, &[])
+    }
+
+    fn spawn_with_env(
+        sandbox: &LiveSandbox,
+        name: &'static str,
+        role: WorkerRole,
+        cwd: &Path,
+        extra_env: &[(&str, &OsStr)],
+    ) -> Self {
         let path = format!(
             "{}:{}",
             sandbox.bin.display(),
             env::var("PATH").expect("PATH must be set for live tests")
         );
-        let child = Command::new(env::current_exe().expect("current test executable"))
-            .args([
-                "--exact",
-                WORKER_TEST,
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .current_dir(cwd)
-            .env_clear()
-            .env("PATH", path)
-            .env("HOME", &sandbox.home)
-            .env("XDG_RUNTIME_DIR", &sandbox.runtime)
-            .env("XDG_CACHE_HOME", &sandbox.cache)
-            .env("PI_CODING_AGENT_DIR", &sandbox.agent)
-            .env(WORKER_ROLE, role.as_str())
-            .env(CONTROL_DIR, &sandbox.control)
-            .env(
-                EXPECT_SHARED,
-                if cwd == sandbox.cwd_a.as_path() {
-                    "yes"
-                } else {
-                    "no"
-                },
-            )
-            .env(PNPM_STORE, &sandbox.pnpm_store)
+        let mut cmd = Command::new(env::current_exe().expect("current test executable"));
+        cmd.args([
+            "--exact",
+            WORKER_TEST,
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", path)
+        .env("HOME", &sandbox.home)
+        .env("XDG_RUNTIME_DIR", &sandbox.runtime)
+        .env("XDG_CACHE_HOME", &sandbox.cache)
+        .env("PI_CODING_AGENT_DIR", &sandbox.agent)
+        .env(WORKER_ROLE, role.as_str())
+        .env(CONTROL_DIR, &sandbox.control)
+        .env(
+            EXPECT_SHARED,
+            if cwd == sandbox.cwd_a.as_path() {
+                "yes"
+            } else {
+                "no"
+            },
+        )
+        .env(PNPM_STORE, &sandbox.pnpm_store);
+        for (key, value) in extra_env {
+            cmd.env(key, value);
+        }
+        let child = cmd
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -334,8 +365,14 @@ fn worker_config(role: WorkerRole) -> SandboxConfig {
             DirCreation::CreateIfMissing,
         ));
     }
+    let sandbox_env_dirs = if matches!(role, WorkerRole::SandboxEnvDirs) {
+        SandboxConfig::builtin().sandbox_env_dirs
+    } else {
+        vec![]
+    };
     SandboxConfig {
         writable_entries,
+        sandbox_env_dirs,
         cache_overlay: role.cache_overlay(),
         masked_paths: vec![],
         ssh_main_config: home.join("missing-ssh-config"),
@@ -504,5 +541,48 @@ fn live_cache_overlay_persists_existing_subdirs_only() {
     assert!(
         !sandbox.cache.join("new-root-file.txt").exists(),
         "new files under cache root must remain ephemeral in tmpfs"
+    );
+}
+
+#[test]
+#[ignore = "requires host Bubblewrap"]
+fn live_sandbox_env_dirs_redirect_unset_and_bind_explicit_overrides() {
+    let sandbox = LiveSandbox::new();
+    let custom_cp = sandbox.home.join("custom-ansible-cp");
+    let worker = LiveWorker::spawn_with_env(
+        &sandbox,
+        "sandbox-env-dirs",
+        WorkerRole::SandboxEnvDirs,
+        &sandbox.cwd_a,
+        &[
+            (
+                "ANSIBLE_SSH_CONTROL_PATH_DIR",
+                OsStr::new("~/custom-ansible-cp"),
+            ),
+            ("ANSIBLE_PERSISTENT_CONTROL_PATH_DIR", OsStr::new("")),
+        ],
+    );
+    worker.finish();
+
+    let tmp_dir = sandbox.tmp_dir(&sandbox.cwd_a);
+    assert_eq!(
+        fs::read_to_string(tmp_dir.join("ansible-tmp/run/probe")).expect("read redirected tmp"),
+        "local-tmp\n"
+    );
+    assert_eq!(
+        fs::read_to_string(tmp_dir.join("ansible-pc/probe")).expect("read redirected pc"),
+        "pc\n"
+    );
+    assert_eq!(
+        fs::read_to_string(custom_cp.join("probe")).expect("read explicit cp override"),
+        "cp-override\n"
+    );
+    assert!(
+        !sandbox.home.join(".ansible").exists(),
+        "redirecting unset Ansible env dirs must not create ~/.ansible on the host"
+    );
+    assert!(
+        !sandbox.cwd_a.join("~").exists(),
+        "tilde-prefixed Ansible override must expand against HOME instead of creating CWD/~"
     );
 }

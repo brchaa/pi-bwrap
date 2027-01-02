@@ -19,6 +19,7 @@ Bubblewrap sandbox launcher for `@earendil-works/pi-coding-agent`.
 - Masks `$HOME/.gemini` via `--tmpfs` (with a CWD exception when explicitly launched inside `~/.gemini`), and masks the private shared-temp roots after all writable/CWD mounts. Launching from inside those roots is refused.
 - Reads `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR` from the environment and passes all CLI arguments verbatim to `pi-coding-agent`.
 - Sets `AGY_ACP_CLI` to the absolute path of the first executable `agy` on the host `PATH`. If `PATH` is unset or empty, or no executable is found, the inherited value is left unchanged.
+- Redirects unset or empty Ansible controller temp/control directories (`ANSIBLE_LOCAL_TEMP`, `ANSIBLE_SSH_CONTROL_PATH_DIR`, `ANSIBLE_PERSISTENT_CONTROL_PATH_DIR`) into the per-CWD shared `/tmp` without touching `$HOME/.ansible`. Explicit host overrides expand leading `~`/`~/`, reject unsupported `~user` or `$` variable-expansion syntax (including canonical targets containing `$`), re-export the canonical path, and follow normal writable mount precedence (shared `/tmp`/`/var/tmp` mounts and configured masks still apply).
 - Creates required directories and explicit environment-variable override directories if missing, while mounting built-in optional toolchain defaults only when they already exist.
 
 ## Install

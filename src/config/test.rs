@@ -3,7 +3,8 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use crate::config::{
-    BaseDir, BasePath, DirCreation, LaunchCommand, ResolvedWritable, SandboxConfig, WritableEntry,
+    BaseDir, BasePath, DirCreation, LaunchCommand, ResolvedSandboxEnvDir, ResolvedWritable,
+    SandboxConfig, SandboxEnvDir, WritableEntry,
 };
 use crate::plan::HostEnv;
 
@@ -88,6 +89,76 @@ fn env_optional_ignores_missing_or_empty_and_preserves_literal_tilde() {
             path: PathBuf::from("~/targets/rust"),
             creation: DirCreation::CreateIfMissing,
         })
+    );
+}
+
+#[test]
+fn sandbox_env_dir_redirects_unset_or_empty_and_binds_explicit_override() {
+    let entry = SandboxEnvDir::new("ANSIBLE_LOCAL_TEMP", "/tmp/ansible-tmp");
+    let expected_default = ResolvedSandboxEnvDir::SandboxDefault {
+        key: OsString::from("ANSIBLE_LOCAL_TEMP"),
+        value: OsString::from("/tmp/ansible-tmp"),
+    };
+
+    assert_eq!(entry.resolve(&env_with(&[])).unwrap(), expected_default);
+    assert_eq!(
+        entry
+            .resolve(&env_with(&[("ANSIBLE_LOCAL_TEMP", "")]))
+            .unwrap(),
+        expected_default
+    );
+    assert_eq!(
+        entry
+            .resolve(&env_with(&[("ANSIBLE_LOCAL_TEMP", "/opt/ansible-tmp")]))
+            .unwrap(),
+        ResolvedSandboxEnvDir::Writable(ResolvedWritable {
+            path: PathBuf::from("/opt/ansible-tmp"),
+            creation: DirCreation::CreateIfMissing,
+        })
+    );
+    assert_eq!(
+        entry
+            .resolve(&env_with(&[("ANSIBLE_LOCAL_TEMP", "~/.ansible/tmp")]))
+            .unwrap(),
+        ResolvedSandboxEnvDir::Writable(ResolvedWritable {
+            path: PathBuf::from("/home/tester/.ansible/tmp"),
+            creation: DirCreation::CreateIfMissing,
+        }),
+        "explicit Ansible env dir overrides must expand leading ~/ to match Ansible path resolution"
+    );
+    assert_eq!(
+        entry
+            .resolve(&env_with(&[("ANSIBLE_LOCAL_TEMP", "~")]))
+            .unwrap(),
+        ResolvedSandboxEnvDir::Writable(ResolvedWritable {
+            path: PathBuf::from("/home/tester"),
+            creation: DirCreation::CreateIfMissing,
+        })
+    );
+
+    for unsupported in [
+        "~other/ansible-tmp",
+        "$HOME/.ansible/tmp",
+        "${TMPDIR}/ansible",
+    ] {
+        assert!(
+            entry
+                .resolve(&env_with(&[("ANSIBLE_LOCAL_TEMP", unsupported)]))
+                .is_err(),
+            "unsupported expansion syntax {unsupported:?} must be rejected before mounting"
+        );
+    }
+
+    assert!(
+        entry
+            .validate_canonical_path(std::path::Path::new("/tmp/safe-dir"))
+            .is_ok()
+    );
+    assert!(
+        entry
+            .validate_canonical_path(std::path::Path::new("/var/lib/$USER/ansible"))
+            .is_err(),
+        "canonical paths containing `$` must be rejected before export"
     );
 }
 
@@ -200,5 +271,56 @@ fn builtin_config_applies_if_exists_to_defaults_and_create_if_missing_to_explici
     assert_eq!(
         cfg.masked_paths,
         vec![BasePath::new(BaseDir::Home, ".gemini")]
+    );
+
+    let default_env_dirs: Vec<_> = cfg
+        .sandbox_env_dirs
+        .iter()
+        .map(|entry| entry.resolve(&default_env).unwrap())
+        .collect();
+    assert_eq!(
+        default_env_dirs,
+        vec![
+            ResolvedSandboxEnvDir::SandboxDefault {
+                key: OsString::from("ANSIBLE_LOCAL_TEMP"),
+                value: OsString::from("/tmp/ansible-tmp"),
+            },
+            ResolvedSandboxEnvDir::SandboxDefault {
+                key: OsString::from("ANSIBLE_SSH_CONTROL_PATH_DIR"),
+                value: OsString::from("/tmp/ansible-cp"),
+            },
+            ResolvedSandboxEnvDir::SandboxDefault {
+                key: OsString::from("ANSIBLE_PERSISTENT_CONTROL_PATH_DIR"),
+                value: OsString::from("/tmp/ansible-pc"),
+            },
+        ]
+    );
+
+    let ansible_override_env = env_with(&[
+        ("ANSIBLE_LOCAL_TEMP", "~/.ansible/custom-tmp"),
+        ("ANSIBLE_SSH_CONTROL_PATH_DIR", "/custom/ansible-cp"),
+        ("ANSIBLE_PERSISTENT_CONTROL_PATH_DIR", ""),
+    ]);
+    let ansible_override_resolved: Vec<_> = cfg
+        .sandbox_env_dirs
+        .iter()
+        .map(|entry| entry.resolve(&ansible_override_env).unwrap())
+        .collect();
+    assert_eq!(
+        ansible_override_resolved,
+        vec![
+            ResolvedSandboxEnvDir::Writable(ResolvedWritable {
+                path: PathBuf::from("/home/tester/.ansible/custom-tmp"),
+                creation: DirCreation::CreateIfMissing,
+            }),
+            ResolvedSandboxEnvDir::Writable(ResolvedWritable {
+                path: PathBuf::from("/custom/ansible-cp"),
+                creation: DirCreation::CreateIfMissing,
+            }),
+            ResolvedSandboxEnvDir::SandboxDefault {
+                key: OsString::from("ANSIBLE_PERSISTENT_CONTROL_PATH_DIR"),
+                value: OsString::from("/tmp/ansible-pc"),
+            },
+        ]
     );
 }

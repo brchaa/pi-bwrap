@@ -10,7 +10,7 @@ use rustix::io::{FdFlags, fcntl_getfd};
 use rustix::process::geteuid;
 use tempfile::TempDir;
 
-use crate::config::DirCreation;
+use crate::config::{DirCreation, SandboxEnvDir};
 use crate::plan::HostEnv;
 use crate::runtime::SandboxLauncher;
 use crate::runtime::shared_tmp::SharedTmpDir;
@@ -261,6 +261,57 @@ fn materialize_dir_enforces_directory_type_and_creation_policy() {
         Some(fs::canonicalize(&missing_req).expect("canon"))
     );
     assert!(missing_req.is_dir());
+}
+
+#[test]
+fn prepare_sandbox_env_dir_rejects_symlink_resolving_to_dollar_path() {
+    let dir = TempDir::new().expect("temp dir");
+    let canonical_base = fs::canonicalize(dir.path()).expect("canon base");
+    let dollar_target = canonical_base.join("dir-$USER");
+    let safe_target = canonical_base.join("dir-safe");
+    fs::create_dir(&dollar_target).expect("create dollar target");
+    fs::create_dir(&safe_target).expect("create safe target");
+
+    let dollar_link = canonical_base.join("ansible-dollar-link");
+    let safe_link = canonical_base.join("ansible-safe-link");
+    symlink(&dollar_target, &dollar_link).expect("symlink to dollar target");
+    symlink(&safe_target, &safe_link).expect("symlink to safe target");
+
+    let entry = SandboxEnvDir::new("ANSIBLE_LOCAL_TEMP", "/tmp/ansible-tmp");
+
+    let dollar_env = HostEnv::new(
+        canonical_base.clone(),
+        1000,
+        canonical_base.clone(),
+        std::collections::HashMap::from([(
+            OsString::from("ANSIBLE_LOCAL_TEMP"),
+            dollar_link.as_os_str().to_os_string(),
+        )]),
+    );
+    assert!(
+        SandboxLauncher::prepare_sandbox_env_dir(&entry, &dollar_env).is_err(),
+        "symlink canonicalizing to a path containing `$` must be rejected"
+    );
+
+    let safe_env = HostEnv::new(
+        canonical_base.clone(),
+        1000,
+        canonical_base,
+        std::collections::HashMap::from([(
+            OsString::from("ANSIBLE_LOCAL_TEMP"),
+            safe_link.as_os_str().to_os_string(),
+        )]),
+    );
+    let (writable, env_override) =
+        SandboxLauncher::prepare_sandbox_env_dir(&entry, &safe_env).expect("safe symlink");
+    assert_eq!(writable, Some(safe_target.clone()));
+    assert_eq!(
+        env_override,
+        (
+            OsString::from("ANSIBLE_LOCAL_TEMP"),
+            safe_target.as_os_str().to_os_string(),
+        )
+    );
 }
 
 #[test]

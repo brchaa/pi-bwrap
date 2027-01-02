@@ -1,7 +1,10 @@
 //! Declarative sandbox configuration values.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+use snafu::{Whatever, whatever};
 
 use crate::plan::HostEnv;
 
@@ -139,6 +142,74 @@ impl WritableEntry {
     }
 }
 
+/// Resolved outcome for a [`SandboxEnvDir`] rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedSandboxEnvDir {
+    /// Explicit host override materialized as a writable bind mount and re-exported canonically.
+    Writable(ResolvedWritable),
+    /// Sandbox-internal default applied via `bwrap --setenv` when unset or empty on the host.
+    SandboxDefault { key: OsString, value: OsString },
+}
+
+/// Environment-configured directory defaulting to a sandbox-internal path when unset.
+///
+/// Unset or empty host variables redirect to `sandbox_default` without creating or binding a
+/// host directory. Explicit host values expand leading `~` / `~/` against [`HostEnv`], reject
+/// unsupported `~user` or `$` variable-expansion syntax, and materialize as writable bind mounts
+/// with `CreateIfMissing`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxEnvDir {
+    pub var: &'static str,
+    pub sandbox_default: &'static str,
+}
+
+impl SandboxEnvDir {
+    pub const fn new(var: &'static str, sandbox_default: &'static str) -> Self {
+        Self {
+            var,
+            sandbox_default,
+        }
+    }
+
+    /// Resolves whether `var` bind-mounts an explicit host path or sets `sandbox_default`.
+    pub fn resolve(&self, env: &HostEnv) -> Result<ResolvedSandboxEnvDir, Whatever> {
+        let Some(raw) = env.non_empty_var(self.var) else {
+            return Ok(ResolvedSandboxEnvDir::SandboxDefault {
+                key: OsString::from(self.var),
+                value: OsString::from(self.sandbox_default),
+            });
+        };
+
+        let bytes = raw.as_bytes();
+        let has_unsupported_tilde =
+            bytes.starts_with(b"~") && bytes != b"~" && !bytes.starts_with(b"~/");
+        if has_unsupported_tilde || bytes.contains(&b'$') {
+            whatever!(
+                "{} contains unsupported path expansion syntax ({:?}); use a concrete path or ~/...",
+                self.var,
+                raw
+            );
+        }
+
+        Ok(ResolvedSandboxEnvDir::Writable(ResolvedWritable {
+            path: env.expand_tilde(raw),
+            creation: DirCreation::CreateIfMissing,
+        }))
+    }
+
+    /// Rejects canonical host paths containing `$`, which Ansible would re-expand after export.
+    pub fn validate_canonical_path(&self, canonical: &Path) -> Result<(), Whatever> {
+        if canonical.as_os_str().as_bytes().contains(&b'$') {
+            whatever!(
+                "{} resolved to a path containing `$` ({}), which Ansible would re-expand",
+                self.var,
+                canonical.display()
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Target executable and fixed leading arguments invoked inside `bwrap`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchCommand {
@@ -171,6 +242,7 @@ impl LaunchCommand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxConfig {
     pub writable_entries: Vec<WritableEntry>,
+    pub sandbox_env_dirs: Vec<SandboxEnvDir>,
     pub cache_overlay: Option<BasePath>,
     pub masked_paths: Vec<BasePath>,
     pub ssh_main_config: PathBuf,
@@ -231,6 +303,11 @@ impl SandboxConfig {
                 WritableEntry::env_optional("UV_TOOL_BIN_DIR", DirCreation::CreateIfMissing),
                 WritableEntry::env_optional("UV_PROJECT_ENVIRONMENT", DirCreation::CreateIfMissing),
                 WritableEntry::under(BaseDir::RuntimeDir, "", DirCreation::CreateIfMissing),
+            ],
+            sandbox_env_dirs: vec![
+                SandboxEnvDir::new("ANSIBLE_LOCAL_TEMP", "/tmp/ansible-tmp"),
+                SandboxEnvDir::new("ANSIBLE_SSH_CONTROL_PATH_DIR", "/tmp/ansible-cp"),
+                SandboxEnvDir::new("ANSIBLE_PERSISTENT_CONTROL_PATH_DIR", "/tmp/ansible-pc"),
             ],
             cache_overlay: Some(BasePath::new(BaseDir::CacheHome, "")),
             masked_paths: vec![BasePath::new(BaseDir::Home, ".gemini")],

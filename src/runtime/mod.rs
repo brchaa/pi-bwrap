@@ -16,7 +16,7 @@ use rustix::fs::{Access, access};
 use rustix::process::{geteuid, getuid};
 use snafu::{FromString, OptionExt, ResultExt, Whatever, whatever};
 
-use crate::config::{BaseDir, DirCreation, SandboxConfig};
+use crate::config::{BaseDir, DirCreation, ResolvedSandboxEnvDir, SandboxConfig, SandboxEnvDir};
 use crate::plan::{BwrapPlan, HostEnv};
 use crate::runtime::shared_tmp::SharedTmpDir;
 use crate::runtime::ssh_config::SshConfigDropIn;
@@ -76,6 +76,14 @@ impl SandboxLauncher {
             {
                 writable_dirs.push(canonical);
             }
+        }
+
+        for entry in &self.config.sandbox_env_dirs {
+            let (writable, env_override) = Self::prepare_sandbox_env_dir(entry, &host_env)?;
+            if let Some(canonical) = writable {
+                writable_dirs.push(canonical);
+            }
+            env_overrides.push(env_override);
         }
 
         let pnpm_store = Self::ensure_pnpm_store(OsStr::new("fnm"))?;
@@ -184,6 +192,25 @@ impl SandboxLauncher {
         env::split_paths(host_env.non_empty_var("PATH")?)
             .map(|dir| host_env.physical_cwd().join(dir).join("agy"))
             .find(|path| path.is_file() && access(path, Access::EXEC_OK).is_ok())
+    }
+
+    fn prepare_sandbox_env_dir(
+        entry: &SandboxEnvDir,
+        host_env: &HostEnv,
+    ) -> Result<(Option<PathBuf>, (OsString, OsString))> {
+        match entry.resolve(host_env)? {
+            ResolvedSandboxEnvDir::Writable(resolved) => {
+                let canonical = Self::materialize_dir(&resolved.path, resolved.creation)?
+                    .expect("SandboxEnvDir explicit override always uses CreateIfMissing");
+                entry.validate_canonical_path(&canonical)?;
+                let override_pair = (
+                    OsString::from(entry.var),
+                    canonical.as_os_str().to_os_string(),
+                );
+                Ok((Some(canonical), override_pair))
+            }
+            ResolvedSandboxEnvDir::SandboxDefault { key, value } => Ok((None, (key, value))),
+        }
     }
 
     /// Resolves a writable directory according to `creation`.

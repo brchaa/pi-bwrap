@@ -3,14 +3,12 @@
 use std::fmt::Write;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
 use rustix::io::{Errno, FdFlags, fcntl_setfd};
-use rustix::process::geteuid;
 use sha2::{Digest, Sha256};
 use snafu::{ResultExt, whatever};
 
@@ -19,16 +17,16 @@ use crate::runtime::Result;
 
 /// Per-CWD shared `/tmp` directory under the host runtime directory.
 ///
-/// Private roots are inaccessible from the sandbox. The per-CWD directory is pinned without
-/// following symlinks, and its contents outlive the launcher until host cleanup.
+/// The shared tmp root is inaccessible from the sandbox. The per-CWD directory is pinned
+/// without following symlinks, and its contents outlive the launcher until host cleanup.
 pub struct SharedTmpDir {
-    private_roots: Vec<PathBuf>,
+    root: PathBuf,
     tmp_mount_fd: OwnedFd,
     var_tmp_mount_fd: OwnedFd,
 }
 
 impl SharedTmpDir {
-    /// Pins the per-CWD directory and records the private roots hidden from the sandbox.
+    /// Pins the per-CWD directory and records the shared tmp root hidden from the sandbox.
     pub fn prepare(runtime_base: &Path, physical_cwd: &Path) -> Result<Self> {
         fs::create_dir_all(runtime_base).with_whatever_context(|_| {
             format!(
@@ -49,35 +47,23 @@ impl SharedTmpDir {
             )
         })?;
 
-        let pi_tmp_fd = Self::ensure_child_dir(runtime_fd.as_fd(), "pi-tmp", runtime_base)?;
-        let root = fs::read_link(format!("/proc/self/fd/{}", pi_tmp_fd.as_raw_fd()))
+        let tmp_root_fd = Self::ensure_child_dir(runtime_fd.as_fd(), "bubblent-tmp", runtime_base)?;
+        let root = fs::read_link(format!("/proc/self/fd/{}", tmp_root_fd.as_raw_fd()))
             .with_whatever_context(|_| {
                 format!(
                     "failed to resolve canonical shared tmp root under {}",
                     runtime_base.display()
                 )
             })?;
-
-        let uid = geteuid().as_raw();
-        let legacy_root = PathBuf::from(format!("/dev/shm/pi-bwrap-{uid}"));
-        let mut private_roots = vec![root.clone()];
-        if let Ok(meta) = legacy_root.symlink_metadata()
-            && meta.is_dir()
-            && meta.uid() == uid
-        {
-            private_roots.push(legacy_root);
-        }
-        for root in &private_roots {
-            if physical_cwd.starts_with(root) {
-                whatever!(
-                    "refusing to launch inside the private shared-tmp root {}",
-                    root.display()
-                );
-            }
+        if physical_cwd.starts_with(&root) {
+            whatever!(
+                "refusing to launch inside the shared tmp root {}",
+                root.display()
+            );
         }
 
         let cwd_dir = Self::cwd_dir_name(physical_cwd);
-        let dir_fd = Self::ensure_child_dir(pi_tmp_fd.as_fd(), &cwd_dir, &root)?;
+        let dir_fd = Self::ensure_child_dir(tmp_root_fd.as_fd(), &cwd_dir, &root)?;
         let tmp_mount_fd = openat(
             &dir_fd,
             ".",
@@ -97,14 +83,14 @@ impl SharedTmpDir {
             )
         })?;
         Ok(Self {
-            private_roots,
+            root,
             tmp_mount_fd,
             var_tmp_mount_fd,
         })
     }
 
-    pub fn private_roots(&self) -> &[PathBuf] {
-        &self.private_roots
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     /// Makes both pinned descriptors inheritable and returns their `bwrap --bind-fd` plan values.

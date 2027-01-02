@@ -123,7 +123,7 @@ impl SandboxLauncher {
         let plan = BwrapPlan::new(
             host_env.physical_cwd().to_path_buf(),
             shared_tmp_fds,
-            shared_tmp_dir.private_roots().to_vec(),
+            shared_tmp_dir.root().to_path_buf(),
             masked_paths,
             tmp_overlay_dir,
             writable_dirs,

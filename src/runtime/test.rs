@@ -35,8 +35,8 @@ fn shared_tmp_dir_shares_per_cwd_and_keeps_entries_after_drop() {
     let dir_b = SharedTmpDir::prepare(runtime_root.path(), cwd_b).expect("tmp dir b");
 
     assert_eq!(
-        dir_a1.private_roots()[0],
-        fs::canonicalize(runtime_root.path().join("pi-tmp")).expect("canon pi-tmp")
+        dir_a1.root(),
+        fs::canonicalize(runtime_root.path().join("bubblent-tmp")).expect("canon bubblent-tmp")
     );
 
     let plan_a1 = dir_a1.prepare_for_exec().expect("plan a1");
@@ -44,7 +44,7 @@ fn shared_tmp_dir_shares_per_cwd_and_keeps_entries_after_drop() {
     let plan_b = dir_b.prepare_for_exec().expect("plan b");
 
     let shared_path = path_of_fd(plan_a1.tmp_fd);
-    assert_eq!(shared_path.parent().unwrap(), dir_a1.private_roots()[0]);
+    assert_eq!(shared_path.parent().unwrap(), dir_a1.root());
     assert_ne!(plan_a1.tmp_fd, plan_a1.var_tmp_fd);
     assert_eq!(shared_path, path_of_fd(plan_a1.var_tmp_fd));
     assert_eq!(shared_path, path_of_fd(plan_a2.tmp_fd));
@@ -113,17 +113,18 @@ fn shared_tmp_dir_pins_mount_fd_to_original_inode_across_rename() {
 }
 
 #[test]
-fn shared_tmp_dir_rejects_symlinked_intermediate_pi_tmp_and_leaf_dirs() {
+fn shared_tmp_dir_rejects_symlinked_intermediate_and_leaf_dirs() {
     let runtime_root = TempDir::new().expect("temp runtime dir");
     let victim_dir = TempDir::new().expect("victim dir");
     let sentinel = victim_dir.path().join("important.txt");
     fs::write(&sentinel, b"do-not-delete").expect("write sentinel");
 
-    symlink(victim_dir.path(), runtime_root.path().join("pi-tmp")).expect("symlink pi-tmp");
+    symlink(victim_dir.path(), runtime_root.path().join("bubblent-tmp"))
+        .expect("symlink bubblent-tmp");
     let intermediate_err = SharedTmpDir::prepare(runtime_root.path(), Path::new("/workspace/proj"));
     assert!(
         intermediate_err.is_err(),
-        "prepare must reject symlinked intermediate pi-tmp directory"
+        "prepare must reject symlinked intermediate bubblent-tmp directory"
     );
     assert!(
         sentinel.exists(),
@@ -151,11 +152,11 @@ fn shared_tmp_dir_rejects_symlinked_intermediate_pi_tmp_and_leaf_dirs() {
 }
 
 #[test]
-fn shared_tmp_dir_rejects_launching_inside_private_root() {
+fn shared_tmp_dir_rejects_launching_inside_shared_tmp_root() {
     let runtime_root = TempDir::new().expect("temp runtime dir");
     let seed_dir = SharedTmpDir::prepare(runtime_root.path(), Path::new("/workspace/ok"))
         .expect("seed tmp dir");
-    let shared_tmp_root = seed_dir.private_roots()[0].clone();
+    let shared_tmp_root = seed_dir.root().to_path_buf();
     let descendant = shared_tmp_root.join("some-session");
     drop(seed_dir);
 

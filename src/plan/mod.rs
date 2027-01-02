@@ -128,14 +128,14 @@ enum WorkspaceMountPlacement {
 ///   It replaces nested writable binds and cache overlays, but follows any enclosing overlay.
 /// - Configured masks follow workspace mounts. Only the original CWD can be re-exposed
 ///   inside a mask, never its siblings.
-/// - Private shared temporary roots are masked via `--tmpfs`
-///   unconditionally after all overlay, writable, and CWD binds, so neither writable roots nor a
-///   CWD mask exception can re-expose the host shared-tmp namespace.
+/// - The shared tmp root is masked via `--tmpfs` unconditionally after all overlay, writable,
+///   and CWD binds, so neither writable roots nor a CWD mask exception can re-expose the host
+///   shared-tmp namespace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BwrapPlan {
     physical_cwd: PathBuf,
     shared_tmp_fds: SharedTmpFds,
-    private_tmp_roots: Vec<PathBuf>,
+    shared_tmp_root: PathBuf,
     masked_paths: Vec<PathBuf>,
     tmp_overlay_dir: Option<PathBuf>,
     writable_dirs: Vec<PathBuf>,
@@ -149,7 +149,7 @@ impl BwrapPlan {
     pub fn new(
         physical_cwd: PathBuf,
         shared_tmp_fds: SharedTmpFds,
-        private_tmp_roots: Vec<PathBuf>,
+        shared_tmp_root: PathBuf,
         masked_paths: Vec<PathBuf>,
         tmp_overlay_dir: Option<PathBuf>,
         writable_dirs: Vec<PathBuf>,
@@ -167,7 +167,7 @@ impl BwrapPlan {
         Self {
             physical_cwd,
             shared_tmp_fds,
-            private_tmp_roots,
+            shared_tmp_root,
             masked_paths: Self::dedup_paths(masked_paths),
             tmp_overlay_dir,
             writable_dirs: Self::dedup_shallowest_first(writable_dirs),
@@ -264,10 +264,8 @@ impl BwrapPlan {
             Self::push_bind(&mut args, &self.physical_cwd, &self.physical_cwd);
         }
 
-        for root in &self.private_tmp_roots {
-            args.push(OsString::from("--tmpfs"));
-            args.push(root.as_os_str().to_os_string());
-        }
+        args.push(OsString::from("--tmpfs"));
+        args.push(self.shared_tmp_root.as_os_str().to_os_string());
 
         args.push(OsString::from("--chdir"));
         args.push(self.physical_cwd.as_os_str().to_os_string());

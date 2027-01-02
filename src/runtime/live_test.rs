@@ -17,10 +17,10 @@ use std::os::unix::fs::symlink;
 use crate::config::{BaseDir, BasePath, DirCreation, LaunchTarget, SandboxConfig, WritableEntry};
 use crate::runtime::SandboxLauncher;
 
-const WORKER_ROLE: &str = "PI_BWRAP_LIVE_WORKER_ROLE";
-const CONTROL_DIR: &str = "PI_BWRAP_LIVE_CONTROL_DIR";
-const EXPECT_SHARED: &str = "PI_BWRAP_LIVE_EXPECT_SHARED";
-const PNPM_STORE: &str = "PI_BWRAP_LIVE_PNPM_STORE";
+const WORKER_ROLE: &str = "BUBBLENT_LIVE_WORKER_ROLE";
+const CONTROL_DIR: &str = "BUBBLENT_LIVE_CONTROL_DIR";
+const EXPECT_SHARED: &str = "BUBBLENT_LIVE_EXPECT_SHARED";
+const PNPM_STORE: &str = "BUBBLENT_LIVE_PNPM_STORE";
 const WORKER_TEST: &str = "runtime::live_test::live_worker";
 const WAIT_FOR_FILE: &str = r#"
 wait_for_file() {
@@ -86,8 +86,8 @@ tmp_inode=$(stat -c %d:%i /tmp)
 var_tmp_inode=$(stat -c %d:%i /var/tmp)
 test "$tmp_inode" = "$var_tmp_inode"
 printf 'shared-ok\n' > /tmp/probe
-: > "$PI_BWRAP_LIVE_CONTROL_DIR/probe-ready"
-wait_for_file "$PI_BWRAP_LIVE_CONTROL_DIR/consumer-exited"
+: > "$BUBBLENT_LIVE_CONTROL_DIR/probe-ready"
+wait_for_file "$BUBBLENT_LIVE_CONTROL_DIR/consumer-exited"
 test "$(cat /tmp/probe)" = 'shared-ok'
 printf 'producer-alive\n' > /tmp/after-consumer
 "#
@@ -98,13 +98,13 @@ set -eu
 tmp_inode=$(stat -c %d:%i /tmp)
 var_tmp_inode=$(stat -c %d:%i /var/tmp)
 test "$tmp_inode" = "$var_tmp_inode"
-wait_for_file "$PI_BWRAP_LIVE_CONTROL_DIR/probe-ready"
-if [ "$PI_BWRAP_LIVE_EXPECT_SHARED" = 'yes' ]; then
+wait_for_file "$BUBBLENT_LIVE_CONTROL_DIR/probe-ready"
+if [ "$BUBBLENT_LIVE_EXPECT_SHARED" = 'yes' ]; then
     test "$(cat /tmp/probe)" = 'shared-ok'
 else
     test ! -e /tmp/probe
 fi
-: > "$PI_BWRAP_LIVE_CONTROL_DIR/consumer-observed"
+: > "$BUBBLENT_LIVE_CONTROL_DIR/consumer-observed"
 "#
             }
             Self::CwdTree => {
@@ -312,7 +312,7 @@ impl LiveSandbox {
             &fnm,
             r#"#!/bin/sh
 if [ "$4" = 'pnpm' ] && [ "$5" = 'store' ] && [ "$6" = 'path' ]; then
-    printf '%s\n' "$PI_BWRAP_LIVE_PNPM_STORE"
+    printf '%s\n' "$BUBBLENT_LIVE_PNPM_STORE"
     exit 0
 fi
 if [ "$5" = 'dlx' ] && [ "$9" = '@earendil-works/pi-coding-agent' ]; then
@@ -350,7 +350,7 @@ exit 1
             .collect::<String>();
         fs::canonicalize(&self.runtime)
             .expect("canonical live runtime dir")
-            .join("pi-tmp")
+            .join("bubblent-tmp")
             .join(name)
     }
 }

@@ -1,5 +1,5 @@
 use std::env;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
@@ -14,7 +14,7 @@ use tempfile::TempDir;
 
 use std::os::unix::fs::symlink;
 
-use crate::config::{BaseDir, BasePath, DirCreation, LaunchCommand, SandboxConfig, WritableEntry};
+use crate::config::{BaseDir, BasePath, DirCreation, LaunchTarget, SandboxConfig, WritableEntry};
 use crate::runtime::SandboxLauncher;
 
 const WORKER_ROLE: &str = "PI_BWRAP_LIVE_WORKER_ROLE";
@@ -290,7 +290,7 @@ impl LiveSandbox {
         let agent = home.join("agent");
         let pnpm_store = root.path().join("pnpm-store");
         let control = home.join("control");
-        let bin = root.path().join("bin");
+        let bin = control.join("bin");
         let cwd_a = root.path().join("workspace/cwd-a");
         let cwd_b = root.path().join("workspace/cwd-b");
         for dir in [
@@ -314,6 +314,10 @@ impl LiveSandbox {
 if [ "$4" = 'pnpm' ] && [ "$5" = 'store' ] && [ "$6" = 'path' ]; then
     printf '%s\n' "$PI_BWRAP_LIVE_PNPM_STORE"
     exit 0
+fi
+if [ "$5" = 'dlx' ] && [ "$9" = '@earendil-works/pi-coding-agent' ]; then
+    shift 9
+    exec "$@"
 fi
 printf 'unexpected fake fnm arguments\n' >&2
 exit 1
@@ -366,7 +370,7 @@ fn worker_config(role: WorkerRole) -> SandboxConfig {
         ));
     }
     let sandbox_env_dirs = if matches!(role, WorkerRole::SandboxEnvDirs) {
-        SandboxConfig::builtin().sandbox_env_dirs
+        SandboxConfig::builtin(LaunchTarget::Pi).sandbox_env_dirs
     } else {
         vec![]
     };
@@ -377,10 +381,7 @@ fn worker_config(role: WorkerRole) -> SandboxConfig {
         masked_paths: vec![],
         ssh_main_config: home.join("missing-ssh-config"),
         ssh_drop_in_dir: home.join("missing-ssh-config.d"),
-        launch: LaunchCommand::new(
-            "/bin/sh",
-            vec![OsString::from("-c"), OsString::from(role.script())],
-        ),
+        target: LaunchTarget::Pi,
     }
 }
 
@@ -437,7 +438,9 @@ fn live_worker() {
         return;
     };
     let launcher = SandboxLauncher::new(worker_config(role));
-    let status = launcher.run(&[]).expect("run live sandbox worker");
+    let status = launcher
+        .run(&["/bin/sh".into(), "-c".into(), role.script().into()])
+        .expect("run live sandbox worker");
     assert_eq!(status, ExitCode::SUCCESS);
 }
 

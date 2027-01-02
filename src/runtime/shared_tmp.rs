@@ -150,7 +150,7 @@ impl SharedTmpDir {
             Ok(dir) => Some(dir),
             Err(err) => {
                 eprintln!(
-                    "pi-bwrap: using runtime directory for temporary files: {}",
+                    "bubblent: using runtime directory for temporary files: {}",
                     snafu::Report::from_error(err)
                 );
                 None

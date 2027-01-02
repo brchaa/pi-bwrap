@@ -339,7 +339,7 @@ fn collect_existing_subdirs_returns_sorted_real_directories_and_skips_symlinks_a
 }
 
 #[test]
-fn find_agy_uses_the_first_executable_in_path_as_an_absolute_path() {
+fn find_agent_uses_the_first_executable_in_path_as_an_absolute_path() {
     let dir = TempDir::new().expect("temp cwd");
     let cwd = dir.path();
     fs::create_dir_all(cwd.join("first/agy")).expect("directory named agy");
@@ -354,16 +354,19 @@ fn find_agy_uses_the_first_executable_in_path_as_an_absolute_path() {
         cwd.to_path_buf(),
         [(OsString::from("PATH"), path)].into(),
     );
-    assert_eq!(SandboxLauncher::find_agy(&env), None);
+    assert_eq!(SandboxLauncher::find_agent(&env, OsStr::new("agy")), None);
 
     write_executable_script(&bin.join("agy"), "#!/bin/sh\nexit 0\n");
     fs::create_dir(cwd.join("last")).expect("last directory");
     symlink(bin.join("agy"), cwd.join("last/agy")).expect("second executable");
-    assert_eq!(SandboxLauncher::find_agy(&env), Some(bin.join("agy")));
+    assert_eq!(
+        SandboxLauncher::find_agent(&env, OsStr::new("agy")),
+        Some(bin.join("agy"))
+    );
 }
 
 #[test]
-fn find_agy_skips_unset_or_empty_path_but_honors_empty_components() {
+fn find_agent_skips_unset_or_empty_path_but_honors_empty_components() {
     let dir = TempDir::new().expect("temp cwd");
     let cwd = dir.path();
     write_executable_script(&cwd.join("agy"), "#!/bin/sh\nexit 0\n");
@@ -372,7 +375,10 @@ fn find_agy_skips_unset_or_empty_path_but_honors_empty_components() {
             .map(|value| (OsString::from("PATH"), OsString::from(value)))
             .into_iter()
             .collect();
-        SandboxLauncher::find_agy(&HostEnv::new(cwd.into(), 1000, cwd.into(), vars))
+        SandboxLauncher::find_agent(
+            &HostEnv::new(cwd.into(), 1000, cwd.into(), vars),
+            OsStr::new("agy"),
+        )
     };
     assert_eq!(lookup(None), None);
     assert_eq!(lookup(Some("")), None);

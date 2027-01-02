@@ -238,6 +238,37 @@ impl LaunchCommand {
     }
 }
 
+/// Selects the executable and its application-specific sandbox policy together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchTarget {
+    Pi,
+    Agy,
+    Antigravity,
+}
+
+impl LaunchTarget {
+    pub fn command(self) -> LaunchCommand {
+        match self {
+            Self::Pi => LaunchCommand::new(
+                "fnm",
+                [
+                    "exec",
+                    "--using",
+                    "default",
+                    "pnpm",
+                    "dlx",
+                    "--allow-build=@google/genai",
+                    "--allow-build=protobufjs",
+                    "--yes",
+                    "@earendil-works/pi-coding-agent",
+                ],
+            ),
+            Self::Agy => LaunchCommand::new("agy", [] as [&str; 0]),
+            Self::Antigravity => LaunchCommand::new("antigravity", [] as [&str; 0]),
+        }
+    }
+}
+
 /// Declarative sandbox policy serving as the single source of truth for mounts and target launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxConfig {
@@ -247,17 +278,44 @@ pub struct SandboxConfig {
     pub masked_paths: Vec<BasePath>,
     pub ssh_main_config: PathBuf,
     pub ssh_drop_in_dir: PathBuf,
-    pub launch: LaunchCommand,
+    pub target: LaunchTarget,
 }
 
 impl SandboxConfig {
-    /// Returns the built-in sandbox policy for `pi-coding-agent`.
+    /// Adds only the selected application's state directories to the shared toolchain policy.
+    pub fn builtin(target: LaunchTarget) -> Self {
+        let mut config = Self::common(target);
+        match target {
+            LaunchTarget::Pi => config
+                .masked_paths
+                .push(BasePath::new(BaseDir::Home, ".gemini")),
+            LaunchTarget::Agy | LaunchTarget::Antigravity => {
+                config.writable_entries.push(WritableEntry::under(
+                    BaseDir::Home,
+                    ".gemini",
+                    DirCreation::CreateIfMissing,
+                ));
+                if target == LaunchTarget::Antigravity {
+                    config.writable_entries.push(WritableEntry::env_or_under(
+                        "XDG_CONFIG_HOME",
+                        "Antigravity",
+                        BaseDir::Home,
+                        ".config/Antigravity",
+                        DirCreation::CreateIfMissing,
+                    ));
+                }
+            }
+        }
+        config
+    }
+
+    /// Shared developer tools are independent of the selected agent.
     ///
     /// Explicit tool-specific overrides (`YARN_GLOBAL_FOLDER`, `CARGO_HOME`, `RUSTUP_HOME`,
     /// `XDG_BIN_HOME`, and optional env overrides) use `CreateIfMissing`. Derived paths under
     /// shared XDG roots such as `$XDG_DATA_HOME/uv` stay `IfExists` because desktop sessions
     /// commonly export `XDG_DATA_HOME` regardless of whether `uv` is installed.
-    pub fn builtin() -> Self {
+    fn common(target: LaunchTarget) -> Self {
         Self {
             writable_entries: vec![
                 WritableEntry::env_or_under(
@@ -310,23 +368,10 @@ impl SandboxConfig {
                 SandboxEnvDir::new("ANSIBLE_PERSISTENT_CONTROL_PATH_DIR", "/tmp/ansible-pc"),
             ],
             cache_overlay: Some(BasePath::new(BaseDir::CacheHome, "")),
-            masked_paths: vec![BasePath::new(BaseDir::Home, ".gemini")],
+            masked_paths: Vec::new(),
             ssh_main_config: PathBuf::from("/etc/ssh/ssh_config"),
             ssh_drop_in_dir: PathBuf::from("/etc/ssh/ssh_config.d"),
-            launch: LaunchCommand::new(
-                "fnm",
-                [
-                    "exec",
-                    "--using",
-                    "default",
-                    "pnpm",
-                    "dlx",
-                    "--allow-build=@google/genai",
-                    "--allow-build=protobufjs",
-                    "--yes",
-                    "@earendil-works/pi-coding-agent",
-                ],
-            ),
+            target,
         }
     }
 }

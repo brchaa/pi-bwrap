@@ -3,8 +3,8 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use crate::config::{
-    BaseDir, BasePath, DirCreation, LaunchCommand, ResolvedSandboxEnvDir, ResolvedWritable,
-    SandboxConfig, SandboxEnvDir, WritableEntry,
+    BaseDir, BasePath, DirCreation, LaunchCommand, LaunchTarget, ResolvedSandboxEnvDir,
+    ResolvedWritable, SandboxConfig, SandboxEnvDir, WritableEntry,
 };
 use crate::plan::HostEnv;
 
@@ -189,8 +189,50 @@ fn launch_command_preserves_passthrough_arguments_verbatim() {
 }
 
 #[test]
+fn builtin_target_rules_for_gemini_and_gui_config() {
+    for target in [
+        LaunchTarget::Pi,
+        LaunchTarget::Agy,
+        LaunchTarget::Antigravity,
+    ] {
+        let cfg = SandboxConfig::builtin(target);
+        assert_eq!(
+            cfg.masked_paths
+                .contains(&BasePath::new(BaseDir::Home, ".gemini")),
+            target == LaunchTarget::Pi
+        );
+        for (config_home, gui_dir) in [
+            ("", "/home/tester/.config/Antigravity"),
+            ("/custom/config", "/custom/config/Antigravity"),
+        ] {
+            let env = env_with(&[("XDG_CONFIG_HOME", config_home)]);
+            let writable: Vec<_> = cfg
+                .writable_entries
+                .iter()
+                .filter_map(|entry| entry.resolve(&env))
+                .collect();
+            for (path, allowed) in [
+                ("/home/tester/.gemini", target != LaunchTarget::Pi),
+                (gui_dir, target == LaunchTarget::Antigravity),
+                ("/custom/config", false),
+                ("/home/tester/.config", false),
+            ] {
+                let entry = writable
+                    .iter()
+                    .find(|entry| entry.path == std::path::Path::new(path));
+                assert_eq!(
+                    entry.map(|entry| entry.creation),
+                    allowed.then_some(DirCreation::CreateIfMissing),
+                    "{target:?}: {path}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn builtin_config_applies_if_exists_to_defaults_and_create_if_missing_to_explicit_overrides() {
-    let cfg = SandboxConfig::builtin();
+    let cfg = SandboxConfig::builtin(LaunchTarget::Pi);
 
     let default_env = env_with(&[]);
     let default_resolved: Vec<_> = cfg

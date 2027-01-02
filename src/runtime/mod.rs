@@ -16,7 +16,9 @@ use rustix::fs::{Access, access};
 use rustix::process::{geteuid, getuid};
 use snafu::{FromString, OptionExt, ResultExt, Whatever, whatever};
 
-use crate::config::{BaseDir, DirCreation, ResolvedSandboxEnvDir, SandboxConfig, SandboxEnvDir};
+use crate::config::{
+    BaseDir, DirCreation, LaunchTarget, ResolvedSandboxEnvDir, SandboxConfig, SandboxEnvDir,
+};
 use crate::plan::{BwrapPlan, HostEnv};
 use crate::runtime::shared_tmp::SharedTmpDir;
 use crate::runtime::ssh_config::SshConfigDropIn;
@@ -42,32 +44,21 @@ impl SandboxLauncher {
     /// launcher relies on `--die-with-parent`.
     pub fn run(&self, passthrough_args: &[OsString]) -> Result<ExitCode> {
         let host_env = Self::capture_host_env()?;
+        let mut launch = self.config.target.command();
+        if self.config.target != LaunchTarget::Pi {
+            launch.program = Self::find_agent(&host_env, &launch.program)
+                .with_whatever_context(|| {
+                    format!("could not find original {:?} on PATH", launch.program)
+                })?
+                .into_os_string();
+        }
         let runtime_base = host_env.base_dir(BaseDir::RuntimeDir);
         let shared_tmp_dir = SharedTmpDir::prepare(&runtime_base, host_env.physical_cwd())?;
 
         let mut writable_dirs = Vec::new();
         let mut env_overrides = vec![(OsString::from("TMPDIR"), OsString::from("/tmp"))];
-        if let Some(agy) = Self::find_agy(&host_env) {
-            env_overrides.push((OsString::from("AGY_ACP_CLI"), agy.into_os_string()));
-        }
-
-        let agent_dir = Self::materialize_dir(&host_env.agent_dir(), DirCreation::CreateIfMissing)?
-            .expect("CreateIfMissing always produces a canonical directory");
-        env_overrides.push((
-            OsString::from("PI_CODING_AGENT_DIR"),
-            agent_dir.as_os_str().to_os_string(),
-        ));
-        writable_dirs.push(agent_dir);
-
-        if let Some(requested_session_dir) = host_env.session_dir() {
-            let session_dir =
-                Self::materialize_dir(&requested_session_dir, DirCreation::CreateIfMissing)?
-                    .expect("CreateIfMissing always produces a canonical directory");
-            env_overrides.push((
-                OsString::from("PI_CODING_AGENT_SESSION_DIR"),
-                session_dir.as_os_str().to_os_string(),
-            ));
-            writable_dirs.push(session_dir);
+        if self.config.target == LaunchTarget::Pi {
+            Self::prepare_pi_env(&host_env, &mut writable_dirs, &mut env_overrides)?;
         }
 
         for entry in &self.config.writable_entries {
@@ -86,9 +77,13 @@ impl SandboxLauncher {
             env_overrides.push(env_override);
         }
 
-        let pnpm_store = Self::ensure_pnpm_store(OsStr::new("fnm"))?;
-        if let Some(canonical) = Self::materialize_dir(&pnpm_store, DirCreation::CreateIfMissing)? {
-            writable_dirs.push(canonical);
+        if self.config.target == LaunchTarget::Pi {
+            let pnpm_store = Self::ensure_pnpm_store(OsStr::new("fnm"))?;
+            if let Some(canonical) =
+                Self::materialize_dir(&pnpm_store, DirCreation::CreateIfMissing)?
+            {
+                writable_dirs.push(canonical);
+            }
         }
 
         let mut tmp_overlay_dir = None;
@@ -123,7 +118,7 @@ impl SandboxLauncher {
 
         let shared_tmp_fds = shared_tmp_dir.prepare_for_exec()?;
 
-        let command = self.config.launch.to_argv(passthrough_args);
+        let command = launch.to_argv(passthrough_args);
         let plan = BwrapPlan::new(
             host_env.physical_cwd().to_path_buf(),
             shared_tmp_fds,
@@ -188,10 +183,50 @@ impl SandboxLauncher {
         Ok(HostEnv::new(home, uid, physical_cwd, vars))
     }
 
-    fn find_agy(host_env: &HostEnv) -> Option<PathBuf> {
+    fn prepare_pi_env(
+        host_env: &HostEnv,
+        writable_dirs: &mut Vec<PathBuf>,
+        env_overrides: &mut Vec<(OsString, OsString)>,
+    ) -> Result<()> {
+        if let Some(agy) = Self::find_agent(host_env, OsStr::new("agy")) {
+            env_overrides.push((OsString::from("AGY_ACP_CLI"), agy.into_os_string()));
+        }
+
+        let agent_dir = Self::materialize_dir(&host_env.agent_dir(), DirCreation::CreateIfMissing)?
+            .expect("CreateIfMissing always produces a canonical directory");
+        env_overrides.push((
+            OsString::from("PI_CODING_AGENT_DIR"),
+            agent_dir.as_os_str().to_os_string(),
+        ));
+        writable_dirs.push(agent_dir);
+
+        if let Some(requested_session_dir) = host_env.session_dir() {
+            let session_dir =
+                Self::materialize_dir(&requested_session_dir, DirCreation::CreateIfMissing)?
+                    .expect("CreateIfMissing always produces a canonical directory");
+            env_overrides.push((
+                OsString::from("PI_CODING_AGENT_SESSION_DIR"),
+                session_dir.as_os_str().to_os_string(),
+            ));
+            writable_dirs.push(session_dir);
+        }
+        Ok(())
+    }
+
+    /// Skips bubblent's own entry points without removing unrelated tools from PATH.
+    fn find_agent(host_env: &HostEnv, name: &OsStr) -> Option<PathBuf> {
+        const WRAPPER: &[u8] = include_bytes!("../../wrapper.sh");
         env::split_paths(host_env.non_empty_var("PATH")?)
-            .map(|dir| host_env.physical_cwd().join(dir).join("agy"))
-            .find(|path| path.is_file() && access(path, Access::EXEC_OK).is_ok())
+            .map(|dir| host_env.physical_cwd().join(dir).join(name))
+            .find(|path| {
+                let Ok(meta) = path.metadata() else {
+                    return false;
+                };
+                meta.is_file()
+                    && access(path, Access::EXEC_OK).is_ok()
+                    && !(meta.len() == WRAPPER.len() as u64
+                        && fs::read(path).is_ok_and(|bytes| bytes == WRAPPER))
+            })
     }
 
     fn prepare_sandbox_env_dir(

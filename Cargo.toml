@@ -1,8 +1,8 @@
 [package]
-name = "pi-bwrap"
+name = "bubblent"
 version = "0.1.0"
 edition = "2024"
-description = "Bubblewrap sandbox launcher for pi-coding-agent"
+description = "Bubblewrap sandbox launcher for Pi and Antigravity"
 
 [dependencies]
 libc = "0.2"

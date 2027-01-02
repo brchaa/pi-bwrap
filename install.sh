@@ -5,7 +5,7 @@ set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 INSTALL_DIR="${INSTALL_DIR:-$HOME/bin}"
 TARGET_DIR="${CARGO_TARGET_DIR:-$SCRIPT_DIR/target}"
-BIN_NAME="pi-bwrap"
+BIN_NAME="bubblent"
 
 CLEANUP_STAGING=""
 cleanup() {
@@ -30,13 +30,18 @@ host_arch() {
 	esac
 }
 
-install_binary() {
+install_executable() {
 	local src=$1
 	local dest=$2
 
 	CLEANUP_STAGING=$(mktemp -- "${dest}.tmp.XXXXXX")
 	install -m 0755 -- "$src" "$CLEANUP_STAGING"
-	mv -fT -- "$CLEANUP_STAGING" "$dest"
+	if [[ ${3:-} == --no-clobber ]]; then
+		ln -T -- "$CLEANUP_STAGING" "$dest"
+		cleanup
+	else
+		mv -fT -- "$CLEANUP_STAGING" "$dest"
+	fi
 	CLEANUP_STAGING=""
 }
 
@@ -46,6 +51,18 @@ declare -A TARGETS=(
 )
 
 current_arch=$(host_arch)
+wrapper="$SCRIPT_DIR/wrapper.sh"
+
+new_wrappers=()
+for name in agy antigravity; do
+	dest="$INSTALL_DIR/$name"
+	if [[ ! -e "$dest" && ! -L "$dest" ]]; then
+		new_wrappers+=("$dest")
+	elif [[ ! -f "$dest" || ! -x "$dest" ]] || ! cmp -s -- "$wrapper" "$dest"; then
+		printf 'install.sh: refusing to replace %s; choose a different INSTALL_DIR\n' "$dest" >&2
+		exit 1
+	fi
+done
 
 for arch in amd64 aarch64; do
 	cargo build --release \
@@ -57,12 +74,15 @@ done
 mkdir -p -- "$INSTALL_DIR"
 
 for arch in amd64 aarch64; do
-	install_binary \
+	install_executable \
 		"$TARGET_DIR/${TARGETS[$arch]}/release/$BIN_NAME" \
-		"$INSTALL_DIR/pi-$arch"
+		"$INSTALL_DIR/$BIN_NAME-$arch"
 done
 
-ln -sfnT -- "pi-$current_arch" "$INSTALL_DIR/pi"
+ln -sfnT -- "$BIN_NAME-$current_arch" "$INSTALL_DIR/$BIN_NAME"
+install_executable "$wrapper" "$INSTALL_DIR/pi"
+for dest in "${new_wrappers[@]}"; do
+	install_executable "$wrapper" "$dest" --no-clobber
+done
 
-printf 'Installed %s/pi-amd64, %s/pi-aarch64, and %s/pi -> pi-%s\n' \
-	"$INSTALL_DIR" "$INSTALL_DIR" "$INSTALL_DIR" "$current_arch"
+printf 'Installed bubblent (%s), pi, agy and antigravity in %s\n' "$current_arch" "$INSTALL_DIR"

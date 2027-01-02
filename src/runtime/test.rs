@@ -1,7 +1,6 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 
 use rustix::fd::BorrowedFd;
@@ -10,7 +9,7 @@ use rustix::io::{FdFlags, fcntl_getfd};
 use rustix::process::geteuid;
 use tempfile::TempDir;
 
-use crate::config::{DirCreation, SandboxEnvDir};
+use crate::config::SandboxEnvDir;
 use crate::plan::HostEnv;
 use crate::runtime::SandboxLauncher;
 use crate::runtime::shared_tmp::SharedTmpDir;
@@ -45,6 +44,7 @@ fn shared_tmp_dir_shares_per_cwd_and_keeps_entries_after_drop() {
     let plan_b = dir_b.prepare_for_exec().expect("plan b");
 
     let shared_path = path_of_fd(plan_a1.tmp_fd);
+    assert_eq!(shared_path.parent().unwrap(), dir_a1.private_roots()[0]);
     assert_ne!(plan_a1.tmp_fd, plan_a1.var_tmp_fd);
     assert_eq!(shared_path, path_of_fd(plan_a1.var_tmp_fd));
     assert_eq!(shared_path, path_of_fd(plan_a2.tmp_fd));
@@ -231,36 +231,30 @@ fn ssh_config_drop_in_filters_permissions_owner_type_fifo_and_main_config() {
 }
 
 #[test]
-fn materialize_dir_enforces_directory_type_and_creation_policy() {
-    let dir = TempDir::new().expect("temp dir");
-    let missing_opt = dir.path().join("optional-missing");
-    let missing_req = dir.path().join("nested/required");
+fn required_and_optional_directories_handle_missing_paths_and_regular_files() {
+    let dir = TempDir::new().unwrap();
+    let missing = dir.path().join("nested/required");
     let regular_file = dir.path().join("not-a-dir");
-    fs::write(&regular_file, b"content").expect("write regular file");
+    fs::write(&regular_file, b"content").unwrap();
 
-    let opt_res = SandboxLauncher::materialize_dir(&missing_opt, DirCreation::IfExists)
-        .expect("IfExists missing should succeed");
-    assert_eq!(opt_res, None);
-    assert!(!missing_opt.exists());
-
-    let file_opt_res = SandboxLauncher::materialize_dir(&regular_file, DirCreation::IfExists)
-        .expect("IfExists regular file should be skipped");
-    assert_eq!(file_opt_res, None);
-
-    let file_req_res =
-        SandboxLauncher::materialize_dir(&regular_file, DirCreation::CreateIfMissing);
-    assert!(
-        file_req_res.is_err(),
-        "CreateIfMissing on an existing regular file must fail"
-    );
-
-    let req_res = SandboxLauncher::materialize_dir(&missing_req, DirCreation::CreateIfMissing)
-        .expect("CreateIfMissing should create");
     assert_eq!(
-        req_res,
-        Some(fs::canonicalize(&missing_req).expect("canon"))
+        SandboxLauncher::canonicalize_dir_if_exists(&missing).unwrap(),
+        None
     );
-    assert!(missing_req.is_dir());
+    assert!(!missing.exists());
+    assert_eq!(
+        SandboxLauncher::canonicalize_dir_if_exists(&regular_file).unwrap(),
+        None
+    );
+    assert!(SandboxLauncher::ensure_dir(&regular_file).is_err());
+    assert!(SandboxLauncher::canonicalize_dir_if_exists(&regular_file.join("child")).is_err());
+
+    let created = SandboxLauncher::ensure_dir(&missing).unwrap();
+    assert_eq!(created, fs::canonicalize(&missing).unwrap());
+    assert_eq!(
+        SandboxLauncher::canonicalize_dir_if_exists(&missing).unwrap(),
+        Some(created)
+    );
 }
 
 #[test]
@@ -336,6 +330,9 @@ fn collect_existing_subdirs_returns_sorted_real_directories_and_skips_symlinks_a
         subdirs,
         vec![canonical_dir.join("alpha"), canonical_dir.join("zeta")]
     );
+    assert!(
+        SandboxLauncher::collect_existing_subdirs(&canonical_dir.join("top-level.txt")).is_err()
+    );
 }
 
 #[test]
@@ -383,88 +380,4 @@ fn find_agent_skips_unset_or_empty_path_but_honors_empty_components() {
     assert_eq!(lookup(None), None);
     assert_eq!(lookup(Some("")), None);
     assert_eq!(lookup(Some(":")), Some(cwd.join("agy")));
-}
-
-#[test]
-fn ensure_pnpm_store_handles_direct_success_fallback_enable_and_final_diagnostics() {
-    let dir = TempDir::new().expect("temp dir");
-
-    let direct_fnm = dir.path().join("fnm-direct");
-    write_executable_script(
-        &direct_fnm,
-        "#!/bin/sh\nif [ \"$4\" = \"pnpm\" ]; then printf '/var/cache/pnpm-store\\n'; exit 0; fi\nexit 1\n",
-    );
-    let direct = SandboxLauncher::ensure_pnpm_store(direct_fnm.as_os_str()).expect("direct ok");
-    assert_eq!(direct, Path::new("/var/cache/pnpm-store"));
-
-    let marker = dir.path().join("pnpm-enabled");
-    let fallback_fnm = dir.path().join("fnm-fallback");
-    write_executable_script(
-        &fallback_fnm,
-        &format!(
-            "#!/bin/sh\nMARKER=\"{}\"\nif [ \"$4\" = \"corepack\" ]; then touch \"$MARKER\"; exit 0; fi\nif [ \"$4\" = \"pnpm\" ] && [ -f \"$MARKER\" ]; then printf '/fallback/store\\n'; exit 0; fi\nprintf 'pnpm not found\\n' >&2\nexit 127\n",
-            marker.display()
-        ),
-    );
-    let fallback =
-        SandboxLauncher::ensure_pnpm_store(fallback_fnm.as_os_str()).expect("fallback ok");
-    assert_eq!(fallback, Path::new("/fallback/store"));
-    assert!(marker.exists());
-
-    let failing_fnm = dir.path().join("fnm-fail");
-    write_executable_script(
-        &failing_fnm,
-        "#!/bin/sh\nif [ \"$4\" = \"corepack\" ]; then exit 0; fi\nprintf 'custom pnpm store error\\n' >&2\nexit 42\n",
-    );
-    let err = SandboxLauncher::ensure_pnpm_store(failing_fnm.as_os_str())
-        .expect_err("final query failure must propagate");
-    let message = err.to_string();
-    assert!(
-        message.contains("42") && message.contains("custom pnpm store error"),
-        "final error must preserve exit status and stderr, got: {message}"
-    );
-}
-
-#[test]
-fn launcher_ignores_sigint_while_child_keeps_default_sigint_disposition() {
-    const SUBPROCESS_ENV: &str = "PI_BWRAP_TEST_SIGINT_SUBPROCESS";
-    if std::env::var_os(SUBPROCESS_ENV).is_some() {
-        let args = vec![
-            OsString::from("-c"),
-            OsString::from("kill -INT \"$PPID\" && kill -INT $$"),
-        ];
-        let mut after_spawn_called = false;
-        let status =
-            SandboxLauncher::spawn_and_wait_ignoring_sigint(OsStr::new("/bin/sh"), &args, || {
-                after_spawn_called = true;
-            })
-            .expect("spawn and wait");
-
-        assert!(after_spawn_called);
-        assert_eq!(
-            status.signal(),
-            Some(libc::SIGINT),
-            "parent must survive SIGINT while child terminates with SIGINT"
-        );
-        return;
-    }
-
-    let exe = std::env::current_exe().expect("current test executable");
-    let output = std::process::Command::new(exe)
-        .env(SUBPROCESS_ENV, "1")
-        .args([
-            "--exact",
-            "runtime::test::launcher_ignores_sigint_while_child_keeps_default_sigint_disposition",
-            "--nocapture",
-        ])
-        .output()
-        .expect("spawn isolated sigint test subprocess");
-
-    assert!(
-        output.status.success(),
-        "isolated sigint subprocess failed ({}):\nstdout: {}\nstderr: {}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
 }

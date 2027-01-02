@@ -111,29 +111,20 @@ fn sandbox_env_dir_redirects_unset_or_empty_and_binds_explicit_override() {
         entry
             .resolve(&env_with(&[("ANSIBLE_LOCAL_TEMP", "/opt/ansible-tmp")]))
             .unwrap(),
-        ResolvedSandboxEnvDir::Writable(ResolvedWritable {
-            path: PathBuf::from("/opt/ansible-tmp"),
-            creation: DirCreation::CreateIfMissing,
-        })
+        ResolvedSandboxEnvDir::Writable(PathBuf::from("/opt/ansible-tmp"))
     );
     assert_eq!(
         entry
             .resolve(&env_with(&[("ANSIBLE_LOCAL_TEMP", "~/.ansible/tmp")]))
             .unwrap(),
-        ResolvedSandboxEnvDir::Writable(ResolvedWritable {
-            path: PathBuf::from("/home/tester/.ansible/tmp"),
-            creation: DirCreation::CreateIfMissing,
-        }),
+        ResolvedSandboxEnvDir::Writable(PathBuf::from("/home/tester/.ansible/tmp")),
         "explicit Ansible env dir overrides must expand leading ~/ to match Ansible path resolution"
     );
     assert_eq!(
         entry
             .resolve(&env_with(&[("ANSIBLE_LOCAL_TEMP", "~")]))
             .unwrap(),
-        ResolvedSandboxEnvDir::Writable(ResolvedWritable {
-            path: PathBuf::from("/home/tester"),
-            creation: DirCreation::CreateIfMissing,
-        })
+        ResolvedSandboxEnvDir::Writable(PathBuf::from("/home/tester"))
     );
 
     for unsupported in [
@@ -351,14 +342,8 @@ fn builtin_config_applies_if_exists_to_defaults_and_create_if_missing_to_explici
     assert_eq!(
         ansible_override_resolved,
         vec![
-            ResolvedSandboxEnvDir::Writable(ResolvedWritable {
-                path: PathBuf::from("/home/tester/.ansible/custom-tmp"),
-                creation: DirCreation::CreateIfMissing,
-            }),
-            ResolvedSandboxEnvDir::Writable(ResolvedWritable {
-                path: PathBuf::from("/custom/ansible-cp"),
-                creation: DirCreation::CreateIfMissing,
-            }),
+            ResolvedSandboxEnvDir::Writable(PathBuf::from("/home/tester/.ansible/custom-tmp")),
+            ResolvedSandboxEnvDir::Writable(PathBuf::from("/custom/ansible-cp")),
             ResolvedSandboxEnvDir::SandboxDefault {
                 key: OsString::from("ANSIBLE_PERSISTENT_CONTROL_PATH_DIR"),
                 value: OsString::from("/tmp/ansible-pc"),

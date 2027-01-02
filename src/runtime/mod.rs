@@ -10,11 +10,11 @@ use std::fs;
 use std::io;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, ExitStatus};
+use std::process::{Child, Command, ExitCode, ExitStatus};
 
 use rustix::fs::{Access, access};
 use rustix::process::{geteuid, getuid};
-use snafu::{FromString, OptionExt, ResultExt, Whatever, whatever};
+use snafu::{OptionExt, ResultExt, Whatever, whatever};
 
 use crate::config::{
     BaseDir, DirCreation, LaunchTarget, ResolvedSandboxEnvDir, SandboxConfig, SandboxEnvDir,
@@ -62,10 +62,16 @@ impl SandboxLauncher {
         }
 
         for entry in &self.config.writable_entries {
-            if let Some(resolved) = entry.resolve(&host_env)
-                && let Some(canonical) = Self::materialize_dir(&resolved.path, resolved.creation)?
-            {
-                writable_dirs.push(canonical);
+            let Some(resolved) = entry.resolve(&host_env) else {
+                continue;
+            };
+            match resolved.creation {
+                DirCreation::CreateIfMissing => {
+                    writable_dirs.push(Self::ensure_dir(&resolved.path)?)
+                }
+                DirCreation::IfExists => {
+                    writable_dirs.extend(Self::canonicalize_dir_if_exists(&resolved.path)?)
+                }
             }
         }
 
@@ -78,19 +84,14 @@ impl SandboxLauncher {
         }
 
         if self.config.target == LaunchTarget::Pi {
-            let pnpm_store = Self::ensure_pnpm_store(OsStr::new("fnm"))?;
-            if let Some(canonical) =
-                Self::materialize_dir(&pnpm_store, DirCreation::CreateIfMissing)?
-            {
-                writable_dirs.push(canonical);
-            }
+            let store = Self::query_pnpm_store()?;
+            writable_dirs.push(Self::ensure_dir(&store)?);
         }
 
         let mut tmp_overlay_dir = None;
         if let Some(spec) = &self.config.cache_overlay {
             let path = spec.resolve(&host_env);
-            let overlay_dir = Self::materialize_dir(&path, DirCreation::CreateIfMissing)?
-                .expect("CreateIfMissing always produces a canonical directory");
+            let overlay_dir = Self::ensure_dir(&path)?;
             if BwrapPlan::use_cache_overlay(host_env.physical_cwd(), &overlay_dir) {
                 writable_dirs.extend(Self::collect_existing_subdirs(&overlay_dir)?);
                 tmp_overlay_dir = Some(overlay_dir);
@@ -131,23 +132,17 @@ impl SandboxLauncher {
             command,
         );
 
-        let status =
-            Self::spawn_and_wait_ignoring_sigint(OsStr::new("bwrap"), &plan.to_args(), || {
-                drop(shared_tmp_dir);
-                drop(ssh_drop_ins);
-            })?;
+        let _sigint_guard = SigintIgnoreGuard::install();
+        let mut child = Self::spawn_bwrap(&plan.to_args())?;
+        drop(shared_tmp_dir);
+        drop(ssh_drop_ins);
 
+        let status = child.wait().whatever_context("failed to wait for bwrap")?;
         Ok(Self::exit_code_from_status(status))
     }
 
-    fn spawn_and_wait_ignoring_sigint(
-        program: &OsStr,
-        args: &[OsString],
-        after_spawn: impl FnOnce(),
-    ) -> Result<ExitStatus> {
-        let _sigint_guard = SigintIgnoreGuard::install();
-
-        let mut cmd = Command::new(program);
+    fn spawn_bwrap(args: &[OsString]) -> Result<Child> {
+        let mut cmd = Command::new("bwrap");
         cmd.args(args);
         unsafe {
             cmd.pre_exec(|| {
@@ -155,16 +150,7 @@ impl SandboxLauncher {
                 Ok(())
             });
         }
-
-        let mut child = cmd.spawn().with_whatever_context(|_| {
-            format!("failed to spawn {}", Path::new(program).display())
-        })?;
-
-        after_spawn();
-
-        child.wait().with_whatever_context(|_| {
-            format!("failed to wait for {}", Path::new(program).display())
-        })
+        cmd.spawn().whatever_context("failed to spawn bwrap")
     }
 
     fn capture_host_env() -> Result<HostEnv> {
@@ -192,23 +178,15 @@ impl SandboxLauncher {
             env_overrides.push((OsString::from("AGY_ACP_CLI"), agy.into_os_string()));
         }
 
-        let agent_dir = Self::materialize_dir(&host_env.agent_dir(), DirCreation::CreateIfMissing)?
-            .expect("CreateIfMissing always produces a canonical directory");
-        env_overrides.push((
-            OsString::from("PI_CODING_AGENT_DIR"),
-            agent_dir.as_os_str().to_os_string(),
-        ));
-        writable_dirs.push(agent_dir);
-
-        if let Some(requested_session_dir) = host_env.session_dir() {
-            let session_dir =
-                Self::materialize_dir(&requested_session_dir, DirCreation::CreateIfMissing)?
-                    .expect("CreateIfMissing always produces a canonical directory");
-            env_overrides.push((
-                OsString::from("PI_CODING_AGENT_SESSION_DIR"),
-                session_dir.as_os_str().to_os_string(),
-            ));
-            writable_dirs.push(session_dir);
+        for (key, path) in [
+            ("PI_CODING_AGENT_DIR", Some(host_env.agent_dir())),
+            ("PI_CODING_AGENT_SESSION_DIR", host_env.session_dir()),
+        ] {
+            if let Some(path) = path {
+                let canonical = Self::ensure_dir(&path)?;
+                env_overrides.push((key.into(), canonical.as_os_str().to_owned()));
+                writable_dirs.push(canonical);
+            }
         }
         Ok(())
     }
@@ -234,9 +212,8 @@ impl SandboxLauncher {
         host_env: &HostEnv,
     ) -> Result<(Option<PathBuf>, (OsString, OsString))> {
         match entry.resolve(host_env)? {
-            ResolvedSandboxEnvDir::Writable(resolved) => {
-                let canonical = Self::materialize_dir(&resolved.path, resolved.creation)?
-                    .expect("SandboxEnvDir explicit override always uses CreateIfMissing");
+            ResolvedSandboxEnvDir::Writable(path) => {
+                let canonical = Self::ensure_dir(&path)?;
                 entry.validate_canonical_path(&canonical)?;
                 let override_pair = (
                     OsString::from(entry.var),
@@ -248,107 +225,79 @@ impl SandboxLauncher {
         }
     }
 
-    /// Resolves a writable directory according to `creation`.
-    ///
-    /// `CreateIfMissing` creates a missing directory and rejects non-directories; `IfExists`
-    /// skips a path that is absent or not a directory.
-    fn materialize_dir(path: &Path, creation: DirCreation) -> Result<Option<PathBuf>> {
-        match creation {
-            DirCreation::CreateIfMissing => {
-                fs::create_dir_all(path).with_whatever_context(|_| {
-                    format!("failed to create writable directory {}", path.display())
-                })?;
-                let canonical = fs::canonicalize(path.join(".")).with_whatever_context(|_| {
-                    format!("failed to canonicalize {}", path.display())
-                })?;
-                Ok(Some(canonical))
-            }
-            DirCreation::IfExists => Self::canonicalize_dir_if_exists(path),
-        }
+    fn ensure_dir(path: &Path) -> Result<PathBuf> {
+        fs::create_dir_all(path).with_whatever_context(|_| {
+            format!("failed to create writable directory {}", path.display())
+        })?;
+        fs::canonicalize(path.join("."))
+            .with_whatever_context(|_| format!("failed to canonicalize {}", path.display()))
     }
 
-    /// Snapshots existing immediate non-symlink subdirectories of canonical `dir` in sorted order.
+    /// Snapshots immediate non-symlink cache directories in sorted order.
+    /// Only per-entry enumeration and file-type errors are best-effort; opening the root
+    /// and binding the selected directories are mandatory.
     ///
     /// Assumes a trusted host cache tree and binds by pathname like other `writable_entries`
     /// rather than FD-pinning each subdirectory.
     fn collect_existing_subdirs(dir: &Path) -> Result<Vec<PathBuf>> {
-        let mut subdirs = Vec::new();
         let entries = fs::read_dir(dir).with_whatever_context(|_| {
             format!("failed to read overlay directory {}", dir.display())
         })?;
-
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                Err(err) => {
-                    return Err(err).with_whatever_context(|_| {
-                        format!("failed to read entry in {}", dir.display())
-                    });
-                }
-            };
-            let file_type = match entry.file_type() {
-                Ok(file_type) => file_type,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                Err(err) => {
-                    return Err(err).with_whatever_context(|_| {
-                        format!("failed to inspect {}", entry.path().display())
-                    });
-                }
-            };
-            if file_type.is_dir() {
-                subdirs.push(dir.join(entry.file_name()));
-            }
-        }
-
+        let mut subdirs: Vec<_> = entries
+            .filter_map(|entry| {
+                let entry = entry
+                    .inspect_err(|err| {
+                        eprintln!("bubblent: skipping cache entry in {}: {err}", dir.display());
+                    })
+                    .ok()?;
+                let kind = entry
+                    .file_type()
+                    .inspect_err(|err| {
+                        eprintln!(
+                            "bubblent: skipping cache entry {}: {err}",
+                            entry.path().display()
+                        );
+                    })
+                    .ok()?;
+                kind.is_dir().then(|| entry.path())
+            })
+            .collect();
         subdirs.sort();
         Ok(subdirs)
     }
 
     fn canonicalize_dir_if_exists(path: &Path) -> Result<Option<PathBuf>> {
-        match fs::canonicalize(path) {
-            Ok(canonical) => match fs::metadata(&canonical) {
-                Ok(meta) if meta.is_dir() => Ok(Some(canonical)),
-                Ok(_) => Ok(None),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-                Err(err) => Err(err)
-                    .with_whatever_context(|_| format!("failed to stat {}", canonical.display())),
-            },
+        let canonical = match fs::canonicalize(path) {
+            Ok(canonical) => canonical,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(err).with_whatever_context(|_| {
+                    format!("failed to canonicalize {}", path.display())
+                });
+            }
+        };
+        match fs::metadata(&canonical) {
+            Ok(meta) => Ok(meta.is_dir().then_some(canonical)),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err)
-                .with_whatever_context(|_| format!("failed to canonicalize {}", path.display())),
+                .with_whatever_context(|_| format!("failed to stat {}", canonical.display())),
         }
     }
 
-    fn ensure_pnpm_store(fnm_program: &OsStr) -> Result<PathBuf> {
-        if let Ok(store) = Self::query_pnpm_store(fnm_program) {
-            return Ok(store);
-        }
-
-        const ENABLE: &str = "`fnm exec --using default corepack enable pnpm`";
-        let enable_output = Command::new(fnm_program)
-            .args(["exec", "--using", "default", "corepack", "enable", "pnpm"])
-            .output()
-            .with_whatever_context(|_| format!("failed to execute {ENABLE}"))?;
-        if !enable_output.status.success() {
-            return Err(Self::exit_failure(
-                ENABLE,
-                enable_output.status,
-                &enable_output.stderr,
-            ));
-        }
-
-        Self::query_pnpm_store(fnm_program)
-    }
-
-    fn query_pnpm_store(fnm_program: &OsStr) -> Result<PathBuf> {
+    fn query_pnpm_store() -> Result<PathBuf> {
         const QUERY: &str = "`fnm exec --using default pnpm store path`";
-        let output = Command::new(fnm_program)
+        let output = Command::new("fnm")
             .args(["exec", "--using", "default", "pnpm", "store", "path"])
             .output()
             .with_whatever_context(|_| format!("failed to execute {QUERY}"))?;
         if !output.status.success() {
-            return Err(Self::exit_failure(QUERY, output.status, &output.stderr));
+            let status = output.status;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            if detail.is_empty() {
+                whatever!("{QUERY} exited with {status}");
+            }
+            whatever!("{QUERY} exited with {status}: {detail}");
         }
 
         let raw = String::from_utf8(output.stdout)
@@ -358,18 +307,6 @@ impl SandboxLauncher {
             whatever!("{QUERY} returned an empty path");
         }
         Ok(PathBuf::from(trimmed))
-    }
-
-    /// Reports a failed command with its exit status and trimmed stderr when present.
-    fn exit_failure(description: &str, status: ExitStatus, stderr: &[u8]) -> Whatever {
-        let stderr = String::from_utf8_lossy(stderr);
-        let detail = stderr.trim();
-        let message = if detail.is_empty() {
-            format!("{description} exited with {status}")
-        } else {
-            format!("{description} exited with {status}: {detail}")
-        };
-        Whatever::without_source(message)
     }
 
     fn exit_code_from_status(status: ExitStatus) -> ExitCode {

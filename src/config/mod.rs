@@ -146,7 +146,7 @@ impl WritableEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedSandboxEnvDir {
     /// Explicit host override materialized as a writable bind mount and re-exported canonically.
-    Writable(ResolvedWritable),
+    Writable(PathBuf),
     /// Sandbox-internal default applied via `bwrap --setenv` when unset or empty on the host.
     SandboxDefault { key: OsString, value: OsString },
 }
@@ -155,8 +155,7 @@ pub enum ResolvedSandboxEnvDir {
 ///
 /// Unset or empty host variables redirect to `sandbox_default` without creating or binding a
 /// host directory. Explicit host values expand leading `~` / `~/` against [`HostEnv`], reject
-/// unsupported `~user` or `$` variable-expansion syntax, and materialize as writable bind mounts
-/// with `CreateIfMissing`.
+/// unsupported `~user` or `$` variable-expansion syntax, and require a writable host directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxEnvDir {
     pub var: &'static str,
@@ -191,10 +190,7 @@ impl SandboxEnvDir {
             );
         }
 
-        Ok(ResolvedSandboxEnvDir::Writable(ResolvedWritable {
-            path: env.expand_tilde(raw),
-            creation: DirCreation::CreateIfMissing,
-        }))
+        Ok(ResolvedSandboxEnvDir::Writable(env.expand_tilde(raw)))
     }
 
     /// Rejects canonical host paths containing `$`, which Ansible would re-expand after export.

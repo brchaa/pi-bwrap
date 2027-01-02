@@ -8,19 +8,16 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
-use rustix::fs::{
-    Mode, OFlags, StatFs, StatVfsMountFlags, fstat, fstatfs, mkdirat, open, openat, statfs,
-};
+use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
 use rustix::io::{Errno, FdFlags, fcntl_setfd};
 use rustix::process::geteuid;
-use rustix::system::sysinfo;
 use sha2::{Digest, Sha256};
 use snafu::{ResultExt, whatever};
 
 use crate::plan::SharedTmpFds;
 use crate::runtime::Result;
 
-/// Per-CWD shared `/tmp` directory on the selected host tmpfs.
+/// Per-CWD shared `/tmp` directory under the host runtime directory.
 ///
 /// Private roots are inaccessible from the sandbox. The per-CWD directory is pinned without
 /// following symlinks, and its contents outlive the launcher until host cleanup.
@@ -62,25 +59,14 @@ impl SharedTmpDir {
             })?;
 
         let uid = geteuid().as_raw();
-        let shm = Path::new("/dev/shm");
-        let name = format!("pi-bwrap-{uid}");
-        let shm_root = shm.join(&name);
+        let legacy_root = PathBuf::from(format!("/dev/shm/pi-bwrap-{uid}"));
         let mut private_roots = vec![root.clone()];
-        let (parent, backing_root) = if root == Path::new(&format!("/run/user/{uid}/pi-tmp"))
-            && Self::prefer_shm(pi_tmp_fd.as_fd(), shm)
-            && let Some(private) = Self::try_private_shm(shm, &name)
+        if let Ok(meta) = legacy_root.symlink_metadata()
+            && meta.is_dir()
+            && meta.uid() == uid
         {
-            private_roots.push(shm_root.clone());
-            (private, shm_root)
-        } else {
-            if let Ok(meta) = shm_root.symlink_metadata()
-                && meta.is_dir()
-                && meta.uid() == uid
-            {
-                private_roots.push(shm_root);
-            }
-            (pi_tmp_fd, root)
-        };
+            private_roots.push(legacy_root);
+        }
         for root in &private_roots {
             if physical_cwd.starts_with(root) {
                 whatever!(
@@ -91,24 +77,29 @@ impl SharedTmpDir {
         }
 
         let cwd_dir = Self::cwd_dir_name(physical_cwd);
-        let dir_fd = Self::ensure_child_dir(parent.as_fd(), &cwd_dir, &backing_root)?;
-        let path = backing_root.join(&cwd_dir);
-        let open_mount_fd = || {
-            openat(
-                &dir_fd,
-                ".",
-                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(),
+        let dir_fd = Self::ensure_child_dir(pi_tmp_fd.as_fd(), &cwd_dir, &root)?;
+        let tmp_mount_fd = openat(
+            &dir_fd,
+            ".",
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .with_whatever_context(|_| {
+            format!(
+                "failed to pin shared tmp directory {}",
+                root.join(&cwd_dir).display()
             )
-            .with_whatever_context(|_| {
-                format!("failed to pin shared tmp directory {}", path.display())
-            })
-        };
-
+        })?;
+        let var_tmp_mount_fd = tmp_mount_fd.try_clone().with_whatever_context(|_| {
+            format!(
+                "failed to duplicate shared tmp fd for {}",
+                root.join(&cwd_dir).display()
+            )
+        })?;
         Ok(Self {
             private_roots,
-            tmp_mount_fd: open_mount_fd()?,
-            var_tmp_mount_fd: open_mount_fd()?,
+            tmp_mount_fd,
+            var_tmp_mount_fd,
         })
     }
 
@@ -126,51 +117,6 @@ impl SharedTmpDir {
             tmp_fd: self.tmp_mount_fd.as_raw_fd(),
             var_tmp_fd: self.var_tmp_mount_fd.as_raw_fd(),
         })
-    }
-
-    fn prefer_shm(runtime: BorrowedFd<'_>, shm: &Path) -> bool {
-        let info = sysinfo();
-        let target = info.totalswap * u64::from(info.mem_unit) / 2;
-        let (Ok(runtime), Ok(shm)) = (fstatfs(runtime), statfs(shm)) else {
-            return false;
-        };
-        let flags = StatVfsMountFlags::from_bits_retain(shm.f_flags as u64);
-        let capacity = |fs: StatFs| fs.f_blocks * fs.f_bsize as u64;
-        shm.f_type == libc::TMPFS_MAGIC as _
-            && !flags.intersects(StatVfsMountFlags::RDONLY | StatVfsMountFlags::NOEXEC)
-            && Self::larger_and_closer(target, capacity(runtime), capacity(shm))
-    }
-
-    fn larger_and_closer(target: u64, current: u64, candidate: u64) -> bool {
-        candidate > current && candidate.abs_diff(target) < current.abs_diff(target)
-    }
-
-    fn try_private_shm(path: &Path, name: &str) -> Option<OwnedFd> {
-        match Self::open_private_shm(path, name) {
-            Ok(dir) => Some(dir),
-            Err(err) => {
-                eprintln!(
-                    "bubblent: using runtime directory for temporary files: {}",
-                    snafu::Report::from_error(err)
-                );
-                None
-            }
-        }
-    }
-
-    fn open_private_shm(path: &Path, name: &str) -> Result<OwnedFd> {
-        let parent = open(path, OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
-            .with_whatever_context(|_| format!("failed to open {}", path.display()))?;
-        let dir = Self::ensure_child_dir(parent.as_fd(), name, path)?;
-        let stat =
-            fstat(&dir).whatever_context("failed to inspect private shared memory directory")?;
-        if stat.st_uid != geteuid().as_raw() || stat.st_mode & 0o777 != 0o700 {
-            whatever!(
-                "unsafe owner or permissions on {}",
-                path.join(name).display()
-            );
-        }
-        Ok(dir)
     }
 
     fn ensure_child_dir(
@@ -213,6 +159,3 @@ impl SharedTmpDir {
         hex
     }
 }
-
-#[cfg(test)]
-mod test;
